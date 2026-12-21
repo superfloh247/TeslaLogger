@@ -85,7 +85,6 @@ namespace TeslaLogger
         private const string INSERVICE = "INSERVICE";
         internal ScanMyTesla scanMyTesla;
         private string _lastShift_State = "P";
-        private static readonly Regex regexAssemblyVersion = new Regex("\n\\[assembly: AssemblyVersion\\(\"([0-9\\.]+)\"", RegexOptions.Compiled);
 
         internal ConcurrentDictionary<string, string> TeslaAPI_Commands = new ConcurrentDictionary<string, string>();
         internal Car car;
@@ -102,13 +101,17 @@ namespace TeslaLogger
         internal static HttpClient httpClientABRP; // defaults to null;
         internal HttpClient httpClientSuCBingo; // defaults to null;
         private HttpClient httpClientTeslaAPI; // defaults to null;
-        private HttpClient httpClientTeslaChargingSites; // defaults to null;
         private HttpClient httpClientGetChargingHistoryV2; // defaults to null;
         private HttpClient httpClientTasker; // defaults to null;
         private static readonly SemaphoreSlim httpClientLock = new SemaphoreSlim(1, 1);
+        // only protects the creation of httpClientTeslaAPI - the token refresh must stay outside of it,
+        // see https://github.com/bassmaster187/TeslaLogger/issues/1792
+        private readonly object httpClientTeslaAPILock = new object();
 
         DateTime lastRefreshToken = DateTime.MinValue;
         internal DateTime nextTeslaTokenFromRefreshToken = DateTime.Now.AddHours(1);
+        // guards the "who refreshes the token now" decision in CheckRefreshToken(), see issue #1792
+        private readonly object refreshTokenClaimLock = new object();
 
         internal int commandCounter = 0;
         internal int commandCounterDrive = 0;
@@ -127,7 +130,6 @@ namespace TeslaLogger
                 httpClientABRP.Dispose();
                 httpClientSuCBingo.Dispose();
                 httpClientTeslaAPI.Dispose();
-                httpClientTeslaChargingSites.Dispose();
                 httpClientGetChargingHistoryV2.Dispose();
                 httpClientTasker?.Dispose();
             }
@@ -451,7 +453,7 @@ namespace TeslaLogger
                 if (String.IsNullOrEmpty(refresh_token))
                     return "";
 
-                if (!String.IsNullOrEmpty(ApplicationSettings.Default.TelemetryClientID))
+                if (!String.IsNullOrEmpty(TelemetrySettings.TelemetryClientID))
                     return UpdateTeslaTokenFromRefreshTokenFromFleetAPIWithClientID(refresh_token);
 
                 return UpdateTeslaTokenFromRefreshTokenFromFleetAPI(refresh_token);
@@ -494,7 +496,7 @@ namespace TeslaLogger
                     {
                         client.Timeout = TimeSpan.FromSeconds(300);
                         ProductInfoHeaderValue userAgent = new ProductInfoHeaderValue("Teslalogger", Assembly.GetExecutingAssembly().GetName().Version.ToString());
-                        httpclient_teslalogger_de.DefaultRequestHeaders.UserAgent.ParseAdd(userAgent.ToString());
+                        client.DefaultRequestHeaders.UserAgent.ParseAdd(userAgent.ToString());
                         client.DefaultRequestHeaders.Accept.Add(new System.Net.Http.Headers.MediaTypeWithQualityHeaderValue("application/json"));
                         client.DefaultRequestHeaders.Connection.Add("keep-alive");
 
@@ -590,16 +592,30 @@ namespace TeslaLogger
             car.LoginRetryCounter = 0;
             car.DbHelper.UpdateTeslaToken();
 
-            try
+            // https://github.com/bassmaster187/TeslaLogger/issues/1792
+            // fire and forget: IsOnlineAsync() is continued on another thread and does api calls for this car.
+            // A blocking .Result here waits for that continuation and can deadlock both threads, so the car was
+            // not logged any more until a restart.
+            CancellationToken ct = car.cts.Token;
+            _ = Task.Run(async () =>
             {
-                _ = IsOnlineAsync(true).Result; // get new Tesla_Streamingtoken;
-                                           // restart streaming thread with new token
-                RestartStreamThreadWithTask();
-            }
-            catch (Exception ex)
-            {
-                car.Log("SetNewAccessToken: " + ex.ToString());
-            }
+                try
+                {
+                    if (ct.IsCancellationRequested)
+                        return;
+
+                    await IsOnlineAsync(true); // get new Tesla_Streamingtoken
+
+                    if (ct.IsCancellationRequested)
+                        return;
+
+                    RestartStreamThreadWithTask(); // restart streaming thread with new token
+                }
+                catch (Exception ex)
+                {
+                    car.Log("SetNewAccessToken: " + ex.ToString());
+                }
+            });
         }
 
         virtual public string GetRegion()
@@ -612,7 +628,7 @@ namespace TeslaLogger
                 }
 
                 HttpClient httpClientTeslaAPI = GetHttpClientTeslaAPI();
-                using (var request = new HttpRequestMessage(HttpMethod.Get, new Uri(ApplicationSettings.Default.TeslaHttpProxyURL + "/api/1/users/region")))
+                using (var request = new HttpRequestMessage(HttpMethod.Get, new Uri(TelemetrySettings.TeslaHttpProxyURL + "/api/1/users/region")))
                 {
                     request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", Tesla_token);
                     Tools.DebugLog($"GetRegion #{car.CarInDB} request: {request.RequestUri}");
@@ -796,7 +812,7 @@ namespace TeslaLogger
             {
                 new KeyValuePair<string, string>("refresh_token", refresh_token),
                 new KeyValuePair<string, string>("grant_type", "refresh_token"),
-                new KeyValuePair<string, string>("client_id", ApplicationSettings.Default.TelemetryClientID),
+                new KeyValuePair<string, string>("client_id", TelemetrySettings.TelemetryClientID),
             }))
                 {
 
@@ -1212,63 +1228,51 @@ namespace TeslaLogger
             return false;
         }
 
-        [MethodImpl(MethodImplOptions.Synchronized)]
         HttpClient GetHttpClientTeslaAPI()
         {
+            // https://github.com/bassmaster187/TeslaLogger/issues/1792
+            // The token refresh must not run inside a lock: UpdateTeslaTokenFromRefreshToken() does blocking
+            // network calls, and it used to call SetNewAccessToken(), which blocked on IsOnlineAsync(); that
+            // continued on another thread and did api calls for this car again. Refreshing while holding the
+            // lock deadlocked the two threads and the car was not logged until a restart.
+            // CheckRefreshToken() also moves nextTeslaTokenFromRefreshToken forward first, so a failed refresh
+            // is not retried on every single api call.
             if (nextTeslaTokenFromRefreshToken < DateTime.UtcNow)
-            {
                 Log($"#{car.CarInDB}: GetHttpClientTeslaAPI - Token expiring soon, refreshing proactively");
-                UpdateTeslaTokenFromRefreshToken();
-            }
 
-            if (httpClientTeslaAPI == null)
+            CheckRefreshToken();
+
+            lock (httpClientTeslaAPILock)
             {
-                if (String.IsNullOrEmpty(Tesla_token) || Tesla_token == "NULL")
+                if (httpClientTeslaAPI == null)
                 {
-                    car.Log("ERROR: Create HTTP Client with wrong Tesla Token!");
-                }
-
-                httpClientTeslaAPI = new HttpClient(new HttpClientHandler()
-                {
-                    SslProtocols = SslProtocols.Tls13
-                });
-                {
-                    httpClientTeslaAPI.DefaultRequestHeaders.Add("x-tesla-user-agent", "TeslaApp/3.4.4-350/fad4a582e/android/8.1.0");
-                    httpClientTeslaAPI.DefaultRequestHeaders.Add("User-Agent", "Mozilla/5.0 (Linux; Android 8.1.0; Pixel XL Build/OPM4.171019.021.D1; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/68.0.3440.91 Mobile Safari/537.36");
-                    // do not set auth headers in DefaultRequestHeaders
-                    // https://makolyte.com/csharp-how-to-make-concurrent-requests-with-httpclient/#Only_use_DefaultRequestHeaders_for_headers_that_dont_change
-                    // httpClientTeslaAPI.DefaultRequestHeaders.Add("Authorization", "Bearer " + Tesla_token);
-                    httpClientTeslaAPI.DefaultRequestHeaders.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
-                    httpClientTeslaAPI.Timeout = TimeSpan.FromSeconds(11);
-                }
-            }
-            return httpClientTeslaAPI;
-        }
-
-        HttpClient GethttpclientTeslaNearbyChargingSites()
-        {
-            httpClientLock.Wait();
-            try
-            {
-                if (httpClientTeslaChargingSites == null)
-                {
-                    httpClientTeslaChargingSites = new HttpClient();
+                    if (String.IsNullOrEmpty(Tesla_token) || Tesla_token == "NULL")
                     {
-                        // https://github.com/ev-map/EVMap/blob/master/app/src/main/java/net/vonforst/evmap/api/availability/TeslaAvailabilityDetector.kt#L444
-                        httpClientTeslaChargingSites.DefaultRequestHeaders.Add("x-tesla-user-agent", "TeslaApp/4.19.5-1667/3a5d531cc3/android/27");
-                        httpClientTeslaChargingSites.DefaultRequestHeaders.Add("User-Agent", "okhttp/4.9.2");
-                        httpClientTeslaChargingSites.DefaultRequestHeaders.Add("Authorization", "Bearer " + Tesla_token);
-                        httpClientTeslaChargingSites.DefaultRequestHeaders.Add("Accept", "*/*");
-                        httpClientTeslaChargingSites.Timeout = TimeSpan.FromSeconds(11);
+                        car.Log("ERROR: Create HTTP Client with wrong Tesla Token!");
+                    }
+
+                    httpClientTeslaAPI = new HttpClient(new HttpClientHandler()
+                    {
+                        SslProtocols = SslProtocols.Tls13
+                    });
+                    {
+                        httpClientTeslaAPI.DefaultRequestHeaders.Add("x-tesla-user-agent", "TeslaApp/3.4.4-350/fad4a582e/android/8.1.0");
+                        httpClientTeslaAPI.DefaultRequestHeaders.Add("User-Agent", "Mozilla/5.0 (Linux; Android 8.1.0; Pixel XL Build/OPM4.171019.021.D1; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/68.0.3440.91 Mobile Safari/537.36");
+                        // do not set auth headers in DefaultRequestHeaders
+                        // https://makolyte.com/csharp-how-to-make-concurrent-requests-with-httpclient/#Only_use_DefaultRequestHeaders_for_headers_that_dont_change
+                        // httpClientTeslaAPI.DefaultRequestHeaders.Add("Authorization", "Bearer " + Tesla_token);
+                        httpClientTeslaAPI.DefaultRequestHeaders.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+                        httpClientTeslaAPI.Timeout = TimeSpan.FromSeconds(11);
                     }
                 }
-                return httpClientTeslaChargingSites;
-            }
-            finally
-            {
-                httpClientLock.Release();
+                return httpClientTeslaAPI;
             }
         }
+
+        // nearby charging sites is requested with GetCommand("nearby_charging_sites") since afefb958,
+        // see GetNearbyChargingSitesOwnerAPI(). A own http client is not needed - and it must not cache the
+        // token in DefaultRequestHeaders, because the token is refreshed while the client lives. Set the
+        // Authorization header per request instead, like GetChargingHistoryV2() does.
 
         HttpClient GethttpclientgetChargingHistoryV2()
         {
@@ -1730,7 +1734,15 @@ namespace TeslaLogger
                     if (car.FleetAPI)
                     {
                         if (car.telemetryParser?.IsOnline() == true)
+                        {
+                            TimeSpan ts = DateTime.Now - lastUpdateEfficiency;
+                            if (ts.TotalMinutes > 240)
+                            {
+                                car.Log("CheckVehicleConfig() because lastUpdateEfficiency > 240 minutes");
+                                CheckVehicleConfig();
+                            }
                             return "online";
+                        }
                         else
                             return "asleep";
                     }
@@ -1831,6 +1843,16 @@ namespace TeslaLogger
                 }
 
                 dynamic jsonResult = JsonConvert.DeserializeObject(resultContent);
+
+                // JsonConvert returns null for empty or "null" bodies (Tesla sends those on rate limits /
+                // gateway errors) — indexing the dynamic then throws
+                // "Cannot perform runtime binding on a null reference" (top spam error in Exceptionless)
+                if (jsonResult == null)
+                {
+                    Log("IsOnline: response not parsable: " + resultContent);
+                    car.CreateExeptionlessLog("WebHelper", "IsOnline: response not parsable", Exceptionless.Logging.LogLevel.Warn).AddObject(resultContent, "resultContent").Submit();
+                    return "NULL";
+                }
 
                 JArray response = jsonResult["response"];
 
@@ -2011,11 +2033,23 @@ namespace TeslaLogger
 
         internal virtual void CheckRefreshToken()
         {
-            if (nextTeslaTokenFromRefreshToken < DateTime.UtcNow)
+            // the marker is moved on before refreshing and only one thread gets the job: two refreshes with
+            // the same refresh_token would invalidate the rotated token of the first one (login_required).
+            // The lock is held for the marker only - UpdateTeslaTokenFromRefreshToken() must run outside of it,
+            // see https://github.com/bassmaster187/TeslaLogger/issues/1792
+            bool refreshNow = false;
+
+            lock (refreshTokenClaimLock)
             {
-                nextTeslaTokenFromRefreshToken = DateTime.UtcNow.AddMinutes(5);
-                UpdateTeslaTokenFromRefreshToken();
+                if (nextTeslaTokenFromRefreshToken < DateTime.UtcNow)
+                {
+                    nextTeslaTokenFromRefreshToken = DateTime.UtcNow.AddMinutes(5);
+                    refreshNow = true;
+                }
             }
+
+            if (refreshNow)
+                UpdateTeslaTokenFromRefreshToken();
         }
 
         protected void CheckVehicleConfig()
@@ -2219,8 +2253,8 @@ namespace TeslaLogger
                 {
                     if (battery == "LFP")
                     {
-                        if (year == 2021 || car.DBWhTR > 0 && car.DBWhTR < 0.130)
-                            WriteCarSettings("0.127", "M3 SR+ LFP 2021");
+                        if (year >= 2021 || car.DBWhTR > 0 && car.DBWhTR < 0.130)
+                            WriteCarSettings("0.138", "M3 SR+ LFP 2021");
                         else
                             WriteCarSettings("0.133", "M3 SR+ LFP");
                     }
@@ -2433,20 +2467,25 @@ namespace TeslaLogger
                     {
                         if (year < 2022)
                         {
-                            WriteCarSettings("0.148", "Y LR AWD (MIC 2021)"); //LG 74kWh
+                            WriteCarSettings("0.148", "Y LR AWD (MIC 2021)"); //LG 5C M48 74kWh
                             return;
                         }
                         else
                         {
-                            WriteCarSettings("0.148", "Y LR AWD (MIC 2022)"); //LG 79kWh
+                            WriteCarSettings("0.148", "Y LR AWD (MIC 2022)"); //LG 5L M50F 79kWh
                             return;
                         }
                     }
                     else if (MIG)
-                    {
-                        WriteCarSettings("0.148", "Y LR AWD (MIG)");
-                        return;
-                    }
+                        if (year >= 2026)
+                        {
+                            WriteCarSettings("0.148", "Y LR AWD (MIG 2026+)"); //LG 5M M53 85kWh
+                        }
+                        else
+                        {
+                            WriteCarSettings("0.148", "Y LR AWD (MIG)");  //LG 5L M50F 79kWh
+                            return;
+                        }
                     else
                     {
                         WriteCarSettings("0.148", "Y LR AWD (US)");
@@ -2473,12 +2512,19 @@ namespace TeslaLogger
                     {
                         if (!AWD && car.Vin[6] == 'E' && (car.Vin[7] == 'S' || car.Vin[7] == 'J'))
                         {
-                            WriteCarSettings("0.142", "Y SR (MIG BYD)");
+                            WriteCarSettings("0.142", "Y SR (MIG BYD)"); //BYD 7C 60kWh
                             return;
                         }
                         else if (battery == "LFP")
                         {
-                            WriteCarSettings("0.142", "Y SR (MIG CATL)");
+                            if (year >= 2026)
+                            {
+                                WriteCarSettings("0.141", "Y SR (MIG CATL 2026+)"); //CATL 6M 64.5kWh
+                            }
+                            else
+                            {
+                                WriteCarSettings("0.142", "Y SR (MIG CATL)");  //CATL 6L 62kWh
+                            }
                             return;
                         }
                     }
@@ -4615,7 +4661,7 @@ WHERE
                 if (proxyServer)
                 {
                     car.Log("Use ProxyServer");
-                    url = ApplicationSettings.Default.TeslaHttpProxyURL + "/api/1/vehicles/" + car.Vin + "/" + cmd;
+                    url = TelemetrySettings.TeslaHttpProxyURL + "/api/1/vehicles/" + car.Vin + "/" + cmd;
                 }
                 else if (car.FleetAPI) // pre 2021 Model S / X
                 {
@@ -4928,24 +4974,20 @@ WHERE
 
             try
             {
+                string versionURL;
                 if (Tools.IsDockerNET8())
-                {
-                    using (HttpClient httpClient = new HttpClient())
-                    {
-                        contents = httpClient.GetStringAsync("https://teslalogger.de/latest_teslalogger_docker_version.txt").GetAwaiter().GetResult();
-                        return contents;
-                    }
-                }
+                    versionURL = "https://teslalogger.de/latest_teslalogger_docker_version.txt";
+                else if (System.IO.File.Exists("BETA"))
+                    versionURL = "https://teslalogger.de/latest_teslalogger_rpi_beta_version.txt";
+                else
+                    versionURL = "https://teslalogger.de/latest_teslalogger_rpi_version.txt";
 
                 using (HttpClient httpClient = new HttpClient())
                 {
-                    contents = httpClient.GetStringAsync("https://raw.githubusercontent.com/bassmaster187/TeslaLogger/master/TeslaLogger/Properties/AssemblyInfo.cs").GetAwaiter().GetResult();
+                    contents = httpClient.GetStringAsync(versionURL).GetAwaiter().GetResult();
                 }
 
-                Match m = regexAssemblyVersion.Match(contents);
-                string version = m.Groups[1].Value;
-
-                return version;
+                return contents.Trim();
             }
             catch (HttpRequestException wex)
             {
@@ -5279,7 +5321,7 @@ WHERE
                 {
                     Tools.SetThreadEnUS();
                     HttpClient httpClientTeslaAPI = GetHttpClientTeslaAPI();
-                    using (var request = new HttpRequestMessage(HttpMethod.Post, new Uri( ApplicationSettings.Default.TeslaHttpProxyURL + "/api/1/vehicles/fleet_status")))
+                    using (var request = new HttpRequestMessage(HttpMethod.Post, new Uri( TelemetrySettings.TeslaHttpProxyURL + "/api/1/vehicles/fleet_status")))
                     {
                         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", Tesla_token);
                         request.Content = content;
@@ -5343,37 +5385,6 @@ WHERE
             }
 
             return null;
-        }
-
-        internal static bool BranchExists(string branch, out HttpStatusCode statusCode)
-        {
-            try
-            {
-                HttpClient client = new HttpClient();
-                client.DefaultRequestHeaders.ConnectionClose = true;
-                ProductInfoHeaderValue userAgent = new ProductInfoHeaderValue("Teslalogger", Assembly.GetExecutingAssembly().GetName().Version.ToString());
-                client.DefaultRequestHeaders.UserAgent.Add(userAgent);
-                client.DefaultRequestHeaders.UserAgent.Add(new ProductInfoHeaderValue("(00000000; " + Thread.CurrentThread.ManagedThreadId + ")"));
-
-                var g = client.GetAsync("https://api.github.com/repos/bassmaster187/TeslaLogger/branches/" + branch).Result;
-                statusCode = g.StatusCode;
-                if (g.IsSuccessStatusCode)
-                {
-                    string res = g.Content.ReadAsStringAsync().Result;
-                    return res.Contains("signature");
-                }
-                else if (g.StatusCode == HttpStatusCode.NotFound)
-                {
-                    return false;
-                }
-            }
-            catch (Exception ex)
-            {
-                ex.ToExceptionless().FirstCarUserID().Submit();
-                Logfile.Log(ex.ToString());
-            }
-            statusCode = 0;
-            return false;
         }
 
     }

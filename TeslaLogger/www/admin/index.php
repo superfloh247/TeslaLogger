@@ -1,4 +1,4 @@
-﻿<?php
+<?php
 require_once("redirect.php");
 require_once("language.php");
 require_once("tools.php");
@@ -16,16 +16,10 @@ global $fleetapiinfo;
 global $car_inactive;
 
 $carNeedSubscription = false;
-$carid = GetDefaultCarId();
-if (isset($_REQUEST["carid"]))
-{
-	$_SESSION["carid"] = intval($_REQUEST["carid"]);
-	$carid = intval($_REQUEST["carid"]);
-}
-else
-{
-	$_SESSION["carid"] = $carid;
-}
+// carid fehlend, leer oder 0: das Standardfahrzeug. Ein 0 im Session verlinkt ueber
+// das Menu index.php?carid=0 und alle Zielseiten stehen ohne Fahrzeug da.
+$carid = GetRequestCarId();
+$_SESSION["carid"] = $carid;
 ?>
 <!DOCTYPE html>
 <html lang="<?php echo $json_data["Language"]; ?>">
@@ -40,14 +34,16 @@ else
     <title>Teslalogger</title>
 	<link rel="stylesheet" href="static/jquery/ui/1.12.1/themes/smoothness/jquery-ui.css">
 	<link rel="stylesheet" href="static/teslalogger_style.css?v=5">
+	<link rel="stylesheet" href="static/teslalogger_ui.css?v=30">
+	<link rel="stylesheet" href="static/teslalogger_index.css?v=7">
 	<script src="static/jquery/jquery-1.12.4.js"></script>
 	<script src="static/jquery/ui/1.12.1/jquery-ui.js"></script>
 	<script src="static/jquery/jquery-migrate-1.4.1.min.js"></script>
-	<link rel="stylesheet" href="static/leaflet/1.4.0/leaflet.css" />
+	<link rel="stylesheet" href="static/leaflet/1.9.4/leaflet.css" />
 	<link rel='stylesheet' id='genericons-css'  href='static/genericons.css?ver=3.0.3' type='text/css' media='all' />
    <!-- Make sure you put this AFTER Leaflet's CSS -->
-	<script src="static/leaflet/1.4.0/leaflet.js"></script>
-	<script src="static/leaflet/1.4.0/leaflet.rotatedMarker.js"></script>
+	<script src="static/leaflet/1.9.4/leaflet.js"></script>
+	<script src="static/leaflet/1.9.4/leaflet.rotatedMarker.js"></script>
 	<style>
 		#changelog{height:350px; overflow: auto;}
 	</style>
@@ -65,6 +61,12 @@ else
 
 	var Display100pctEnable = "<?php echo($Display100pctEnable); ?>";
 
+	var followCar = true;		// map keeps the car centered until the user drags the map
+	var lastPos = null;
+	var connFailSince = null;	// time of the first failed request in a row
+	var connLost = false;
+	var ageFormat = null;
+
 	var perfEntries = performance.getEntriesByType("navigation");
 	if (perfEntries && perfEntries.length > 0 && perfEntries[0].type === "back_forward") {
 		location.reload(true);
@@ -77,9 +79,10 @@ else
 	map = new L.Map('map');
   // Define layers and add them to the control widget
     L.control.layers({
-      'OpenStreetMap': L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+      'OpenStreetMap': L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
         attribution: '&copy; <a href="http://www.openstreetmap.org/copyright">OpenStreetMap</a>',
-        maxZoom: 19
+        maxZoom: 19,
+        referrerPolicy: 'strict-origin-when-cross-origin'
       }).addTo(map), // Add default layer to map
       'OpenTopoMap': L.tileLayer('https://{s}.tile.opentopomap.org/{z}/{x}/{y}.png', {
         attribution: 'Map data: &copy; <a href="http://www.openstreetmap.org/copyright">OpenStreetMap</a>, <a href="http://viewfinderpanoramas.org">SRTM</a> | Map style: &copy; <a href="https://opentopomap.org">OpenTopoMap</a> (<a href="https://creativecommons.org/licenses/by-sa/3.0/">CC-BY-SA</a>)',
@@ -95,6 +98,14 @@ else
         })
       })
     }).addTo(map);
+
+	// dragstart is only fired for user interaction, not for panTo()
+	map.on('dragstart', function() { setFollowCar(false); });
+	$('#follow_toggle').on('click', function() { setFollowCar(!followCar); });
+
+	// the map card grows with its neighbours, Leaflet has to be told about the new size
+	if (window.ResizeObserver)
+		new ResizeObserver(function() { map.invalidateSize(); }).observe(document.getElementById('map'));
 
 	var greenIcon = L.icon({iconUrl: 'img/marker-icon-green.png', shadowUrl: 'static/images/marker-shadow.png', iconAnchor:   [12, 40], popupAnchor:  [0, -25]});
 
@@ -119,6 +130,9 @@ else
 		  url: "current_json.php",
 		  dataType: "json"
 		  }).done(function( jsonData ) {
+			connFailSince = null;
+			setConnectionLost(false);
+
 			if ("ideal_battery_range_km" in jsonData && "battery_level" in jsonData && "battery_range_km" in jsonData && "odometer" in jsonData) {
 				if (LengthUnit == "mile")
 				{
@@ -169,7 +183,7 @@ else
 				$('#full_battery_range_km_span').hide();
 			}
 
-			$('#battery_level').text(jsonData["battery_level"]);
+			$('#battery_level').text(Number(jsonData["battery_level"]).toLocaleString(loc,{maximumFractionDigits:1, minimumFractionDigits: 1}));
 			if (jsonData["car_version"]) {
 				var car_version = jsonData["car_version"];
 
@@ -181,30 +195,41 @@ else
 				$('#car_version_link').attr("href", "https://www.notateslaapp.com/software-updates/version/"+ car_version +"/release-notes");
 			}
 
+			var isCharging = false;
+
 			if (car_inactive)
 			{
-				$('#car_status').html("<font color='red'><?php t("Inactive"); ?></font>");
-				$('#car_statusLabel').text("<?php t("Status"); ?>:");
+				setCarStatus("inactive", "<?php t("Inactive"); ?>", "");
 				hideSMT();
 			}
 			else if (jsonData["FatalError"])
 			{
+				// FatalError may contain a link (HTML) from Teslalogger
+				var errortext = jsonData["FatalError"];
+
 				if (jsonData["FatalError"] == "missing_key")
 				{
-					var missingkeytext = "<?php t("FatalErrorMissingKey"); ?>";
-					missingkeytext = missingkeytext.replace("{LINK}", '<a href="https://www.tesla.com/_ak/teslalogger.de" target="_blank">LINK</a>');
-
-					$('#car_status').html('<font color="red">'+missingkeytext+'</font>');
+					errortext = "<?php t("FatalErrorMissingKey"); ?>";
+					errortext = errortext.replace("{LINK}", '<a href="https://www.tesla.com/_ak/teslalogger.de" target="_blank">LINK</a>');
 				}
-				else
-					$('#car_status').html("<font color='red'>"+ jsonData["FatalError"] +"</font>");
+				else if (jsonData["FatalError"] == "unsupported_hardware")
+				{
+					errortext = "<?php t("FatalErrorUnsupportedHardware"); ?>";
+					errortext = errortext.replace("{LINK}", '<a href="' + credentials_link + '">LINK</a>');
+				}
+				else if (jsonData["FatalError"] == "max_configs")
+				{
+					errortext = "<?php t("FatalErrorMaxConfigs"); ?>";
+				}
 
-				$('#car_statusLabel').html("<font color='red'><?php t("Fatal Error"); ?>: </font>");
-				
+				setCarStatus("error", "<?php t("Fatal Error"); ?>", errortext);
+
 				updateSMT(jsonData);
 			}
 			else if (jsonData["charging"])
 			{
+				isCharging = true;
+
 				var ttfc = jsonData["time_to_full_charge"];
 				var hour = parseInt(ttfc);
 				var minute = Math.round((ttfc - hour) *60);
@@ -214,15 +239,14 @@ else
 
 				var datetime = at.toLocaleTimeString(loc, { hour: '2-digit', minute: '2-digit' });
 
-				$('#car_statusLabel').text("<?php t("Charging"); ?>:");
-				$('#car_status').html(jsonData["charger_power"] + " kW / +" + jsonData["charge_energy_added"] + " kWh<br>" +
-                                        "<?php t("Done"); ?>: "+ hour +"h "+minute+"m <br><?php t("Done at"); ?>: " + datetime +  " / " + jsonData["charge_limit_soc"] +"%");
+				setCarStatus("charging", "<?php t("Charging"); ?>",
+					jsonData["charger_power"] + " kW / +" + jsonData["charge_energy_added"] + " kWh<br>" +
+					"<?php t("Done"); ?>: "+ hour +"h "+minute+"m <br><?php t("Done at"); ?>: " + datetime +  " / " + jsonData["charge_limit_soc"] +"%");
 
 				updateSMT(jsonData);
 			}
 			else if (jsonData["driving"])
 			{
-				$('#car_statusLabel').text("<?php t("Driving"); ?>:");
 				var str = "";
 				if (LengthUnit == "mile")
 					str = (jsonData["speed"]/ km2mls).toFixed(0) + " mph"
@@ -241,17 +265,17 @@ else
 					}
 				}
 
-				$('#car_status').html(str);
+				setCarStatus("driving", "<?php t("Driving"); ?>", str);
 
 				updateSMT(jsonData);
 			}
 			else if (jsonData["online"] && !jsonData["falling_asleep"])
 			{
-				var text = "<?php t("Online"); ?>";
+				var lines = [];
 
 				if (jsonData["is_preconditioning"])
 				{
-					text = text + "<br><?php t("Preconditioning"); ?> ";
+					var text = "<?php t("Preconditioning"); ?> ";
 					if (TemperatureUnit == "fahrenheit")
 					{
 						text += (parseFloat(jsonData["inside_temperature"]) * 9/5 + 32).toFixed(1) + " °F";
@@ -260,40 +284,39 @@ else
 					{
 						text += parseFloat(jsonData["inside_temperature"]).toFixed(1) + " °C";
 					}
+					lines.push(text);
 				}
 
 				if (jsonData["sentry_mode"])
-					text = text + "<br><?php t("Sentry Mode"); ?>";
+					lines.push("<?php t("Sentry Mode"); ?>");
 
 				if (jsonData["battery_heater"])
-					text = text + "<br><?php t("Battery Heater"); ?>";
+					lines.push("<?php t("Battery Heater"); ?>");
 
-				$('#car_statusLabel').text("<?php t("Status"); ?>:");
-				$('#car_status').html(text);
+				setCarStatus("online", "<?php t("Online"); ?>", lines.join("<br>"));
 
 				updateSMT(jsonData);
 			}
 			else if (jsonData["sleeping"])
 			{
-				$('#car_statusLabel').text("<?php t("Status"); ?>:");
-				$('#car_status').text("<?php t("Sleeping"); ?>");
+				setCarStatus("asleep", "<?php t("Sleeping"); ?>", "");
 
 				hideSMT();
 			}
 			else if (jsonData["falling_asleep"])
 			{
-				$('#car_statusLabel').text("<?php t("Status"); ?>:");
-				$('#car_status').text("<?php t("Falling asleep"); ?>");
+				setCarStatus("asleep", "<?php t("Falling asleep"); ?>", "");
 
 				hideSMT();
 			}
 			else
 			{
-				$('#car_statusLabel').text("<?php t("Status"); ?>:");
-				$('#car_status').text("<?php t("Offline"); ?>");
+				setCarStatus("offline", "<?php t("Offline"); ?>", "");
 
 				hideSMT();
 			}
+
+			updateBattery(jsonData, isCharging);
 
 			if (jsonData["trip_max_speed"] && jsonData["trip_avg_kwh"] && jsonData["trip_distance"]) {
 				if (LengthUnit == "mile")
@@ -322,6 +345,7 @@ else
 
 			var ts = new Date(Date.parse(jsonData["ts"]));
 			$("#last_update").text(ts.toLocaleTimeString(loc, { day: '2-digit', month: '2-digit', year: 'numeric' }));
+			$("#last_update_age").text(formatAge(ts));
 
 			var trip_duration_sec = jsonData["trip_duration_sec"];
 			var min = Math.floor(trip_duration_sec / 60);
@@ -330,6 +354,22 @@ else
 				sec = "0"+sec;
 
 			$("#trip_duration_sec").text(min + ":" + sec);
+
+			// Ø speed = distance / duration, derived from the current trip data
+			if (trip_duration_sec > 0 && jsonData["trip_distance"] > 0)
+			{
+				var avg_speed = jsonData["trip_distance"] * 3600 / trip_duration_sec;
+
+				if (LengthUnit == "mile")
+				{
+					avg_speed /= km2mls;
+					$("#lt_kmh_avg").text("mph");
+				}
+
+				$("#trip_avg_speed").text(avg_speed.toFixed(0));
+			}
+			else
+				$("#trip_avg_speed").text("---");
 
 			if (jsonData["software_update_status"] && jsonData["software_update_status"].length > 0)
 			{
@@ -347,6 +387,16 @@ else
 			{
 				$("#SoftwareUpdateRow").hide();
 			}
+
+			if (jsonData["is_preconditioning"])
+				$("#preconditioning").show();
+			else
+				$("#preconditioning").hide();
+
+			if (jsonData["battery_heater"])
+				$("#battery_heater").show();
+			else
+				$("#battery_heater").hide();
 
 			if (jsonData["open_windows"] > 0)
 				$("#window_open").show();
@@ -373,16 +423,25 @@ else
 			else
 				$("#unlocked").show();
 
+			// flat tire / low pressure: show if at least one tire that has a reading is below 2.6 bar
+			var tpms = [jsonData["tpms_pressure_fl"], jsonData["tpms_pressure_fr"], jsonData["tpms_pressure_rl"], jsonData["tpms_pressure_rr"]];
+			var lowPressure = tpms.some(function(p) { return p > 0 && p < 2.6; });
+			if (lowPressure)
+				$("#flat_tire").show();
+			else
+				$("#flat_tire").hide();
+
 				
 
 			var p = L.latLng(parseFloat(jsonData["latitude"]), parseFloat(jsonData["longitude"]));
+			lastPos = p;
 
 			if (!mapInit)
 			{
 				map.setView(p, <?php echo getZoomLevel(); ?>);
 				mapInit = true;
 			}
-			else
+			else if (followCar)
 				map.panTo(p);
 
 			if (marker != null)
@@ -398,7 +457,83 @@ else
 
 			marker = L.marker(p, {icon : icon, rotationAngle: jsonData["heading"] });
 			marker.addTo(map);
+		}).fail(function() {
+			// a single failed request is ignored, the hint appears after 3 seconds without a valid answer
+			if (connFailSince === null)
+				connFailSince = Date.now();
+			else if (Date.now() - connFailSince >= 3000)
+				setConnectionLost(true);
 		});
+	}
+
+	function setCarStatus(state, label, detailsHtml)
+	{
+		$('#car_statusLabel').text(label).attr('data-state', state);
+		$('#car_status').html(detailsHtml);
+	}
+
+	function updateBattery(jsonData, isCharging)
+	{
+		var level = Number(jsonData["battery_level"]);
+		if (!("battery_level" in jsonData) || !isFinite(level))
+			return;
+
+		level = Math.max(0, Math.min(100, level));
+
+		$('#battery_fill').css('width', level + '%');
+		$('#battery_bar').attr('aria-valuenow', Math.round(level))
+			.toggleClass('is-critical', level <= 10)
+			.toggleClass('is-low', level > 10 && level <= 20);
+
+		var limit = Number(jsonData["charge_limit_soc"]);
+		if (isCharging && limit > 0 && limit <= 100)
+			$('#charge_limit_marker').css('left', limit + '%').show();
+		else
+			$('#charge_limit_marker').hide();
+	}
+
+	function setFollowCar(follow)
+	{
+		followCar = follow;
+		$('#follow_toggle').attr('aria-checked', follow ? 'true' : 'false');
+
+		if (follow && mapInit && lastPos != null)
+			map.panTo(lastPos);
+	}
+
+	function setConnectionLost(lost)
+	{
+		if (lost == connLost)
+			return;
+
+		connLost = lost;
+		$('#tl_grid').toggleClass('is-stale', lost);
+
+		if (lost)
+			$('#conn_error').show();
+		else
+			$('#conn_error').hide();
+	}
+
+	// "5 minutes ago" in the browser language, empty if the browser can't do it
+	function formatAge(date)
+	{
+		if (isNaN(date.getTime()) || !(window.Intl && Intl.RelativeTimeFormat))
+			return "";
+
+		if (ageFormat == null)
+			ageFormat = new Intl.RelativeTimeFormat(loc, { numeric: "auto" });
+
+		var sec = Math.max(0, Math.round((Date.now() - date.getTime()) / 1000));
+
+		if (sec < 60)
+			return "(" + ageFormat.format(0, "second") + ")";
+		if (sec < 3600)
+			return "(" + ageFormat.format(-Math.floor(sec / 60), "minute") + ")";
+		if (sec < 86400)
+			return "(" + ageFormat.format(-Math.floor(sec / 3600), "hour") + ")";
+
+		return "(" + ageFormat.format(-Math.floor(sec / 86400), "day") + ")";
 	}
 
 	function encodeHTML(dirtyString) {
@@ -495,79 +630,132 @@ else
     echo(menu($teslaloggername));
 ?>
 
-  <div id="content" style="max-width:1036px;">
+  <div id="content" class="tl-page">
   <div id="info">
-  <table class="HeaderT">
-	  <thead><td colspan="2" class="HeaderStyle"><?php t("Info"); ?></td></thead>
-	  <tr><td colspan="2"><span id="InfoText"></span></td></tr>
-	  <tr><td></td><td style="float:right;"><button id="NegativeButton"><?php t("No"); ?></button> <button id="PositiveButton"><?php t("Yes"); ?></button></td></tr>
-  </table>
+	<div class="HeaderT tl-card tl-info">
+		<h2 class="tl-card-title"><?php t("Info"); ?></h2>
+		<div id="InfoText"></div>
+		<div class="tl-info-actions"><button id="NegativeButton"><?php t("No"); ?></button> <button id="PositiveButton"><?php t("Yes"); ?></button></div>
+	</div>
   </div>
-  <div style="float:left;">
-  <table class="b1 THeader">
-	  <thead><td colspan="2" class="HeaderL HeaderStyle">
-	  	<?php t("Car Info"); ?> <span id="displayname">- <?= $display_name ?></span>
-	  		<img id="window_open" class="caricons" src="img/window_open.png" title="Open Window">
-			<img id="frunk_open"class="caricons" src="img/frunk_open.png" title="Frunk Open">
-			<img id="trunk_open"class="caricons" src="img/trunk_open.png" title="Trunk Open">
-			<img id="door_open"class="caricons" src="img/door_open.png" title="Door Open">
-			<img id="unlocked"class="caricons" src="img/unlocked.png" title="Unlocked">
-		</td>
-	  </thead>
+
+  <div id="conn_error" class="tl-alert tl-alert-danger" role="alert" style="display: none;"><?php t("No connection to Teslalogger"); ?></div>
+
+  <div id="tl_grid" class="tl-grid">
+	<section class="tl-card tl-hero">
 	  <?php
 	  	if ($carNeedFleetAPI)
-	  		echo("<tr><td><font color='red'><b>".get_text("FleetAPI")."</b></font></td><td><a href='password_fleet.php?id=$carid&vin=$carVIN'>".get_text("FleetAPIRequired")." ⚠️</a></td></tr>");
+	  		echo("<div class='tl-alert tl-alert-danger'><b>".get_text("FleetAPI")."</b><a href='password_fleet.php?id=$carid&vin=$carVIN'>".get_text("FleetAPIRequired")." ⚠️</a></div>");
 		else if ($carNeedSubscription)
 		{
 			?>
 			<!-- car need subscription -->
-			<tr id="subscriptioninfo" style='display: none;'><td><font color='red'><b><?php t("Subscription") ?></b></font></td><td><a href='https://buy.stripe.com/9AQaHNdU33k29Vu144?client_reference_id=<?=$carVIN?>'><?php t("SubscriptionRequired") ?>⚠️</a><br><a href="javascript:showInfoRestricted();">Funktion eingeschränkt⚠️</a></td></tr>
+			<div id="subscriptioninfo" class="tl-alert tl-alert-danger" style='display: none;'><b><?php t("Subscription") ?></b><a href='https://buy.stripe.com/9AQaHNdU33k29Vu144?client_reference_id=<?=$carVIN?>'><?php t("SubscriptionRequired") ?>⚠️</a><a href="javascript:showInfoRestricted();">Funktion eingeschränkt⚠️</a></div>
 			<script>
 				$(document).ready(function(){
 					$.ajax({
 						url: "subscription-check.php?vin=<?=$carVIN?>",
 					}).done(function(data) {
-						if (data == "No subscription") {
+						if (data == "No subscription" || subscriptionExpired(data)) {
 							$("#subscriptioninfo").show();
 						} 
                     }).fail(function(jqXHR, textStatus, errorThrown) {
                         console.error("Error: " + textStatus, errorThrown);
                     });
                 });
+
+				// As long as a subscription record exists, even an expired one,
+				// the server answers {"current_period_end":"..."}. An expired
+				// subscription restricts the functions like no subscription at
+				// all, so the warning is shown for it too. 5 day grace period,
+				// same as the teslalogger.de whitelist (stripe/subscription-all.php).
+				function subscriptionExpired(data) {
+					try {
+						var sub = (typeof data == "string") ? JSON.parse(data) : data;
+						if (!sub || !sub.current_period_end)
+							return false;
+						var end = new Date(String(sub.current_period_end).replace(" ", "T"));
+						if (isNaN(end.getTime()))
+							return false;
+						return end.getTime() + 5 * 24 * 60 * 60 * 1000 < Date.now();
+					} catch (e) {
+						return false;
+					}
+				}
             </script>
 			<?php
 		}
 	
 	  ?>
-	  <tr><td width="130px"><b><span id="car_statusLabel"></span></b></td><td width="180px"><span id="car_status"></span></td></tr>
-	  <tr id='CellTempRow'><td><b><?php t("Cell Temp"); ?>:</b></td><td><span id="CellTemp"></span></td></tr>
-	  <tr id='BMSMaxChargeRow'><td><b><?php t("Max Charge"); ?>:</b></td><td><span id="BMSMaxCharge"></span></td></tr>
-	  <tr id='BMSMaxDischargeRow'><td><b><?php t("Max Discharge"); ?>:</b></td><td><span id="BMSMaxDischarge"></span></td></tr>
-	  <tr id='CellImbalanceRow'><td><b><?php t("Cell Imbalance"); ?>:</b></td><td><span id="CellImbalance"></span></td></tr>
-	  <tr><td><b><?php t("Typical Range"); ?>:</b></td><td><span id="ideal_battery_range_km">---</span> / <span id="battery_level">---</span> %<span id="full_battery_range_km_span"><br>= <span id="full_battery_range_km">---</span> / 100 %</span>
-</td></tr>
-	  <tr><td><b><?php t("Odometer"); ?>:</b></td><td><span id="odometer">---</span></td></tr>
-	  <tr><td><b><?php t("Car Version"); ?>:</b></td><td><a href='' id="car_version_link" target="_blank" title="Release Notes"><span id="car_version"></a></span></td></tr>
-	  <tr><td><b><?php t("Last Update"); ?>:</b></td><td><span id="last_update">---</span></td></tr>
-	  <tr><td><b>Teslalogger:</b></td><td><?php checkForUpdates();?></td></tr>
-	  <tr id="SoftwareUpdateRow"><td><b><?php t("Software Update"); ?>:</b></td><td><span id="software_update"></span></td></tr>
-<!--  </table>
+		
+		<div class="tl-hero-head">
+			<h2 class="tl-hero-name"><?= htmlspecialchars($display_name ?? "") ?></h2>
+			<div class="tl-caricons">
+				<img id="preconditioning" class="caricons" src="img/preconditioning.png" alt="Preconditioning" title="Preconditioning">
+				<img id="battery_heater" class="caricons" src="img/battery_heater.png" alt="Battery Heater" title="Battery Heater">
+				<img id="window_open" class="caricons" src="img/window_open.png" alt="Open Window" title="Open Window">
+				<img id="frunk_open" class="caricons" src="img/frunk_open.png" alt="Frunk Open" title="Frunk Open">
+				<img id="trunk_open" class="caricons" src="img/trunk_open.png" alt="Trunk Open" title="Trunk Open">
+				<img id="door_open" class="caricons" src="img/door_open.png" alt="Door Open" title="Door Open">
+				<img id="unlocked" class="caricons" src="img/unlocked.png" alt="Unlocked" title="Unlocked">
+				<img id="flat_tire" class="caricons" src="img/flat_tire.png" alt="Low Tire Pressure" title="Low Tire Pressure">
+			</div>
+			<div class="tl-hero-status">
+				<span id="car_statusLabel" class="tl-badge"></span>
+				<span id="car_status" class="tl-status-text"></span>
+			</div>
+		</div>
+		<div class="tl-hero-numbers">
+			<div class="tl-soc"><span id="battery_level">---</span><span class="tl-soc-unit">%</span></div>
+			<div class="tl-range">
+				<span class="tl-range-value" id="ideal_battery_range_km">---</span>
+				<span class="tl-range-label"><?php t("Typical Range"); ?><span id="full_battery_range_km_span" style="display: none;"> = <span id="full_battery_range_km">---</span> / 100 %</span></span>
+			</div>
+		</div>
+		<div id="battery_bar" class="tl-battery" role="progressbar" aria-label="<?php t("SOC"); ?>" aria-valuemin="0" aria-valuemax="100">
+			<div id="battery_fill" class="tl-battery-fill"></div>
+			<div id="charge_limit_marker" class="tl-battery-limit" style="display: none;"></div>
+		</div>
+	</section>
 
-  <table style="float:left;" class="THeader"> -->
-	  <thead><td colspan="2" class="HeaderL HeaderStyle"><?php t("Last Trip"); ?></td></thead>
-	  <tr><td width="130px"><b><?php t("Start"); ?>:</b></td><td width="180px"><span id="trip_start"></span></td></tr>
-	  <tr><td><b><?php t("Duration"); ?>:</b></td><td><span id="trip_duration_sec">---</span> <?php t("min"); ?></td></tr>
-	  <tr><td><b><?php t("Distance"); ?>:</b></td><td><span id="trip_distance">---</span> <span id="lt_trip_distance_km"><?php t("km"); ?></span></td></tr>
-	  <tr><td><b><?php t("Consumption"); ?>:</b></td><td><span id="trip_kwh">---</span> <?php t("kWh"); ?></td></tr>
-	  <tr><td><b><?php t("Ø Consumption"); ?>:</b></td><td><span id="trip_avg_kwh">---</span> <span id="lt_whkm"><?php t("Wh/km"); ?></span></td></tr>
-	  <tr><td><b><?php t("Max km/h"); ?>:</b></td><td><span id="max_speed">---</span> <span id='lt_kmh'><?php t("km/h"); ?></span> </td></tr>
-  </table>
+	<section class="tl-card tl-details">
+		<h2 class="tl-card-title"><?php t("Car Info"); ?></h2>
+		<dl class="tl-list">
+			<div class="tl-row"><dt><?php t("Odometer"); ?></dt><dd><span id="odometer">---</span></dd></div>
+			<div class="tl-row"><dt><?php t("Car Version"); ?></dt><dd><a href='' id="car_version_link" target="_blank" title="Release Notes"><span id="car_version"></span></a></dd></div>
+			<div class="tl-row" id="SoftwareUpdateRow" style="display: none;"><dt><?php t("Software Update"); ?></dt><dd><span id="software_update"></span></dd></div>
+			<div class="tl-row"><dt><?php t("Last Vehicle Data"); ?></dt><dd><span id="last_update">---</span> <span id="last_update_age" class="tl-muted"></span></dd></div>
+			<div class="tl-row"><dt>Teslalogger</dt><dd><?php checkForUpdates();?></dd></div>
+			<div class="tl-row" id='CellTempRow' style="display: none;"><dt><?php t("Cell Temp"); ?></dt><dd><span id="CellTemp"></span></dd></div>
+			<div class="tl-row" id='BMSMaxChargeRow' style="display: none;"><dt><?php t("Max Charge"); ?></dt><dd><span id="BMSMaxCharge"></span></dd></div>
+			<div class="tl-row" id='BMSMaxDischargeRow' style="display: none;"><dt><?php t("Max Discharge"); ?></dt><dd><span id="BMSMaxDischarge"></span></dd></div>
+			<div class="tl-row" id='CellImbalanceRow' style="display: none;"><dt><?php t("Cell Imbalance"); ?></dt><dd><span id="CellImbalance"></span></dd></div>
+		</dl>
+	</section>
+
+	<section class="tl-card tl-trip">
+		<div class="tl-card-head">
+			<h2 class="tl-card-title"><?php t("Last Trip"); ?></h2>
+			<span class="tl-muted tl-trip-start"><?php t("Start"); ?>: <span id="trip_start"></span></span>
+		</div>
+		<div class="tl-stats">
+			<div><span class="tl-stat-value"><span id="trip_distance">---</span> <span class="tl-stat-unit" id="lt_trip_distance_km"><?php t("km"); ?></span></span><span class="tl-stat-label"><?php t("Distance"); ?></span></div>
+			<div><span class="tl-stat-value"><span id="trip_duration_sec">---</span> <span class="tl-stat-unit"><?php t("min"); ?></span></span><span class="tl-stat-label"><?php t("Duration"); ?></span></div>
+			<div><span class="tl-stat-value"><span id="trip_kwh">---</span> <span class="tl-stat-unit"><?php t("kWh"); ?></span></span><span class="tl-stat-label"><?php t("Consumption"); ?></span></div>
+			<div><span class="tl-stat-value"><span id="trip_avg_kwh">---</span> <span class="tl-stat-unit" id="lt_whkm"><?php t("Wh/km"); ?></span></span><span class="tl-stat-label"><?php t("Ø Consumption"); ?></span></div>
+			<div><span class="tl-stat-value"><span id="max_speed">---</span> <span class="tl-stat-unit" id='lt_kmh'><?php t("km/h"); ?></span></span><span class="tl-stat-label"><?php t("Max km/h"); ?></span></div>
+			<div><span class="tl-stat-value"><span id="trip_avg_speed">---</span> <span class="tl-stat-unit" id="lt_kmh_avg"><?php t("km/h"); ?></span></span><span class="tl-stat-label"><?php t("Ø Speed"); ?></span></div>
+		</div>
+	</section>
+
+	<section class="tl-card tl-map-card">
+		<div class="tl-card-head">
+			<h2 class="tl-card-title"><?php t("Current Pos"); ?></h2>
+			<button type="button" id="follow_toggle" class="tl-switch" role="switch" aria-checked="true"><span class="tl-switch-track"></span><?php t("Follow vehicle"); ?></button>
+		</div>
+		<div id="map"></div>
+	</section>
   </div>
-
-  <table style="float:left;">
-	  <thead style="background-color:#d0d0d0; color:#000000;"><td colspan="2" style="font-weight:bold;"><?php t("Current Pos"); ?></td></thead>
-	  <tr><td width="680px"><div id="map" style="height: 400px; z-index:0;" /></td></tr>
-  </table>
 
   <?php
 
@@ -583,21 +771,15 @@ else
 	if (empty($installed))
 		$installed = GetFromTeslalogger("getversion");
 
-	if (file_exists("/etc/teslalogger/BRANCH"))
-		$branch = file_get_contents("/etc/teslalogger/BRANCH");
-
-	if (!empty($branch))
+	if (isDockerNET8())
+		$onlineversion = file_get_contents("https://teslalogger.de/latest_teslalogger_docker_version.txt");
+	elseif (file_exists("/etc/teslalogger/Debug/net8.0/BETA") || file_exists("/etc/teslalogger/BETA"))
 	{
-		echo("<font color='red'>$branch</font>/");
-		$onlineversion = getTeslaloggerVersion("https://raw.githubusercontent.com/bassmaster187/TeslaLogger/$branch/TeslaLogger/Properties/AssemblyInfo.cs");
+		echo("<font color='red'>beta</font>/");
+		$onlineversion = file_get_contents("https://teslalogger.de/latest_teslalogger_rpi_beta_version.txt");
 	}
 	else
-	{
-		if (isDockerNET8())
-			$onlineversion = file_get_contents("https://teslalogger.de/latest_teslalogger_docker_version.txt");
-		else
-			$onlineversion = getTeslaloggerVersion("https://raw.githubusercontent.com/bassmaster187/TeslaLogger/master/TeslaLogger/Properties/AssemblyInfo.cs");
-	}
+		$onlineversion = file_get_contents("https://teslalogger.de/latest_teslalogger_rpi_version.txt");
 
 	if ($installed != $onlineversion)
 	{
@@ -633,9 +815,19 @@ function getZoomLevel()
   global $language;
 
   if (isset($language) && strlen($language) > 1 && $language != "de")
-	echo(file_get_contents("https://teslalogger.de/teslalogger_content_index-".$language.".php", 0, stream_context_create(["http"=>["timeout"=>3]])));
+	$remoteinfo = file_get_contents("https://teslalogger.de/teslalogger_content_index-".$language.".php", 0, stream_context_create(["http"=>["timeout"=>3]]));
   else
-	echo(file_get_contents("https://teslalogger.de/teslalogger_content_index.php", 0, stream_context_create(["http"=>["timeout"=>3]])));
+	$remoteinfo = file_get_contents("https://teslalogger.de/teslalogger_content_index.php", 0, stream_context_create(["http"=>["timeout"=>3]]));
+
+  // no empty card if teslalogger.de is not reachable
+  if (!empty($remoteinfo))
+  {
+	// the remote file starts with a UTF-8 BOM, which would show up as an empty line at the top of the card
+	if (substr($remoteinfo, 0, 3) === "\xEF\xBB\xBF")
+		$remoteinfo = substr($remoteinfo, 3);
+
+	echo("<section class=\"tl-card tl-remote\">".$remoteinfo."</section>");
+  }
 
   ?>
   </div>
@@ -645,6 +837,10 @@ function getZoomLevel()
 	 	echo "true";
 	else 
 		echo "false";?>;
+
+	// credentials link for fatal errors that need the user's action: menu() only knows
+	// $carVIN while the body is rendered, so the head script uses this variable
+	var credentials_link = "password.php?id=<?= $carid ?>&vin=<?= isset($carVIN) ? $carVIN : "" ?>";
 
 	<?php require_once("info.php"); ?>
   </script>

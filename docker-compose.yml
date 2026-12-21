@@ -20,8 +20,11 @@ services:
       - /var/run/docker.sock:/var/run/docker.sock
     depends_on:
       - database
+    env_file:
+      - .env
     environment:
       - TZ=${TZ:-Europe/Berlin}
+      - COMPOSE_VERSION=1
     ports:
       - ${TESLALOGGER_PORT:-5010}:5000
     labels:
@@ -61,12 +64,17 @@ services:
     image: bassmaster187/teslalogger-grafana:latest
     container_name: teslalogger-grafana
     restart: always
-    volumes: 
+    volumes:
+      - teslalogger-net8-grafanadata:/var/lib/grafana/
       - teslalogger-net8-grafanadashboards:/var/lib/grafana/dashboards/
       - teslalogger-net8-grafanaplugins:/var/lib/grafana/plugins/
     environment:
       - GF_SECURITY_ADMIN_PASSWORD=teslalogger
       - TZ=${TZ:-Europe/Berlin}
+      # grafana/grafana#132528: the background preinstaller unloads the bundled MySQL plugin
+      # before updating it from the plugin catalog; if the download fails (blocked/intercepted
+      # network), the plugin is gone and the teslalogger datasource breaks ("Datasource not found").
+      - GF_PLUGINS_PREINSTALL_AUTO_UPDATE=false
     ports:
       - ${GRAFANA_PORT:-3000}:3000
     depends_on:
@@ -107,17 +115,23 @@ services:
       
       
   # watchtower updates label "teslalogger-stack" only
+  # The enable/scope labels let watchtower update itself (self-update);
+  # EPHEMERAL_SELF_UPDATE stops the old container before starting the new one
   watchtower:
     image: nickfedor/watchtower:latest
     container_name: teslalogger-watchtower
     restart: always
     volumes:
         - /var/run/docker.sock:/var/run/docker.sock
-    command: --debug --http-api-update --scope teslalogger-stack
+    command: --debug --http-api-update --cleanup --scope teslalogger-stack
     environment:
       - WATCHTOWER_HTTP_API_TOKEN=${WATCHTOWER_TOKEN}
       - WATCHTOWER_LABEL_ENABLE=true
       - WATCHTOWER_SCOPE=teslalogger-stack
+      - WATCHTOWER_EPHEMERAL_SELF_UPDATE=true
+    labels:
+      - com.centurylinklabs.watchtower.enable=${WATCHTOWER_ENABLE:-true}
+      - com.centurylinklabs.watchtower.scope=teslalogger-stack
       
       
 volumes:
@@ -126,3 +140,4 @@ volumes:
     teslalogger-net8-sqlschema:
     teslalogger-net8-grafanadashboards:
     teslalogger-net8-grafanaplugins:
+    teslalogger-net8-grafanadata:

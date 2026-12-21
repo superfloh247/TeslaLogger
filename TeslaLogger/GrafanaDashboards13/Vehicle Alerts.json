@@ -17,7 +17,7 @@
   },
   "editable": true,
   "fiscalYearStartMonth": 0,
-  "graphTooltip": 0,
+  "graphTooltip": 2,
   "id": 42,
   "links": [],
   "liveNow": false,
@@ -242,7 +242,7 @@
         "showValue": "never",
         "stacking": "none",
         "tooltip": {
-          "mode": "single",
+          "mode": "shared",
           "sort": "none"
         },
         "xTickLabelRotation": 0,

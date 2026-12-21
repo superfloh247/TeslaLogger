@@ -11,6 +11,7 @@ using System.Threading.Tasks;
 using Exceptionless;
 using MySql.Data.MySqlClient;
 using TeslaLoggerNET8.Lucid;
+using TeslaLoggerNET8.Mercedes;
 
 namespace TeslaLogger
 {
@@ -239,13 +240,14 @@ namespace TeslaLogger
             _syncRoot.Wait();
             try
             {
+                    // CarInDB must be set before FromKVS(), it is the key into jsonStringHolder
+                    this.CarInDB = CarInDB;
                     CurrentJSON = new CurrentJSON(this);
                     CurrentJSON.FromKVS();
                     teslaAPIState = new TeslaAPIState(this);
                     this.TeslaName = TeslaName;
                     this.TeslaPasswort = TeslaPasswort;
                     this.CarInAccount = CarInAccount;
-                    this.CarInDB = CarInDB;
                     this.Tesla_Token = StringCipher.Decrypt(TeslaToken);
                     this.Tesla_Token_Expire = TeslaTokenExpire;
                     this.ModelName = ModelName;
@@ -286,6 +288,11 @@ namespace TeslaLogger
                     {
                         dbHelper = new LucidDBHelper((LucidCar)this);
                         webhelper = new LucidWebHelper((LucidCar)this);
+                    }
+                    else if (this is TeslaLoggerNET8.Mercedes.MercedesCar)
+                    {
+                        dbHelper = new MercedesDBHelper((MercedesCar)this);
+                        webhelper = new MercedesWebHelper((MercedesCar)this);
                     }
                     else if (this is TeslaLoggerNET8.Kafka.KafkaCar)
                     {
@@ -349,6 +356,9 @@ namespace TeslaLogger
 
                     await InitStage3Async();
 
+                    if (!run)
+                        return;
+
                     if (ApplicationSettings.Default.UseTelemetryServer)
                     {
                         if (FleetAPI)
@@ -382,6 +392,13 @@ namespace TeslaLogger
                                 currentJSON.CreateCurrentJSON();
                                 ExitCarThread("Car not supported by Fleet Telemetry");
                             }
+                        }
+                        else
+                        {
+                            // The car uses the Owners API: a fatal error reported by a former
+                            // fleet telemetry login (e.g. unsupported_hardware of an old Model
+                            // S/X) must not stay on the dashboard forever.
+                            ClearTelemetryLoginFatalError();
                         }
                     }
                     else
@@ -484,6 +501,7 @@ namespace TeslaLogger
             }
             finally
             {
+                telemetry?.StopConnection();
                 Log("*** Exit Loop !!!");
             }
         }
@@ -503,6 +521,19 @@ namespace TeslaLogger
 
             return true;
             */
+        }
+
+        // Fatal errors set by the fleet telemetry login (missing_key, unsupported_hardware,
+        // max_configs) do not apply once the car uses the Owners API - e.g. after switching
+        // an old Model S/X back. Without this the red dashboard error would never disappear.
+        private void ClearTelemetryLoginFatalError()
+        {
+            string error = currentJSON.FatalError;
+            if (error == "missing_key" || error == "unsupported_hardware" || error == "max_configs")
+            {
+                currentJSON.FatalError = null;
+                currentJSON.CreateCurrentJSON();
+            }
         }
 
         private async Task InitStage3Async()
@@ -526,6 +557,7 @@ namespace TeslaLogger
                 if (webhelper.Tesla_token == "NULL")
                 {
                     ExitCarThread("Tesla_token == NULL");
+                    return;
                 }
 
                 LogToken();
@@ -533,6 +565,7 @@ namespace TeslaLogger
                 if (DBHelper.DBConnectionstring.Length == 0)
                 {
                     ExitCarThread("DBHelper.DBConnectionstring.Length == 0");
+                    return;
                 }
 
                 if (!DbHelper.GetRegion())
@@ -544,6 +577,7 @@ namespace TeslaLogger
                 if (webhelper.GetVehicles() == "NULL")
                 {
                     ExitCarThread("wh.GetVehicles() == NULL");
+                    return;
                 }
 
                 DbHelper.GetEconomy_Wh_km(webhelper);
@@ -637,6 +671,7 @@ namespace TeslaLogger
             if (VIN2DBCarID.ContainsKey(vin))
                 VIN2DBCarID.Remove(vin);
 
+            telemetry?.StopConnection();
             cts.Cancel();
         }
 

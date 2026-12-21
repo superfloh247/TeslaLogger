@@ -66,6 +66,18 @@ namespace TeslaLogger
         public bool databaseCalls = true;
 
         public event EventHandler handleACChargeChange;
+        public event EventHandler handleTokenRefreshed;
+
+        internal int tokenRefreshFailedBackoffMs = 60 * 1000;
+        internal int tokenRefreshFailedBackoffMaxMs = 10 * 60 * 1000;
+        int tokenRefreshFailedRetryCount = 0;
+
+        // Abgelehnter Telemetrie-Login ("token expired"): auch mit frisch geholtem Token kann die
+        // Antwort gleich bleiben (Scope-/Account-Problem). Ohne Pause reconnectet der Client im
+        // Sekundentakt und hängt damit Telemetrie-Server und Tesla-API zu.
+        internal int telemetryLoginRejectedBackoffMs = 60 * 1000;
+        internal int telemetryLoginRejectedBackoffMaxMs = 30 * 60 * 1000;
+        int telemetryLoginRejectedCount = 0;
 
         internal TelemetryParser(Car c)
         {
@@ -239,7 +251,22 @@ namespace TeslaLogger
 
                         foreach (dynamic ji in jData)
                         {
-                            InsertAlertAsync(ji, resultContent);
+                            // await, like every other Insert*Async here: before, exceptions were lost as
+                            // unobserved task exceptions (only DB errors reached Exceptionless via
+                            // ExecuteSQLQueryAsync, everything else silently disappeared).
+                            // catch per alert: one broken alert must not skip the rest of the batch
+                            try
+                            {
+                                await InsertAlertAsync(ji, resultContent);
+                            }
+                            catch (Exception ex)
+                            {
+                                // report to Exceptionless so problems stay visible fleet-wide. MySqlExceptions
+                                // are skipped: DBHelper.ExecuteSQLQueryAsync already submitted them, don't double report.
+                                if (!(ex is MySqlException))
+                                    ex.ToExceptionless().FirstCarUserID().AddObject(ji.ToString(), "alert_json").Submit();
+                                Log("InsertAlert failed: " + ex.ToString());
+                            }
                         }
                     }
                 }
@@ -254,6 +281,7 @@ namespace TeslaLogger
                         case "ConfigAlreadySent":
                             string Config = j["Config"];
                             Log("Config Already Sent: " + Config);
+                            ResetTelemetryLoginBackoff();
                             break;
                         default:
                             Log("Unhandled Teslalogger MSG: " + resultContent);
@@ -288,9 +316,8 @@ namespace TeslaLogger
                 string key = jj["key"];
                 dynamic value = jj["value"];
 
-                // Skip invalid values early
-
-                if (value.ContainsKey("invalid") && value["invalid"] == true)
+                // Skip invalid values early, when it matters
+                if (key != "DestinationName" && value.ContainsKey("invalid") && value["invalid"] == true)
                 {
                     Log($"Invalid value for key: {key}");
                     continue;
@@ -1361,7 +1388,7 @@ namespace TeslaLogger
                     if (speed == null)
                         speed = 0;
 
-                    var power = PrintPS();
+                    var power = PrintKW();
 
                     if (IsCharging)
                         await car.webhelper.SendDataToAbetterrouteplannerAsync(ts, car.CurrentJSON.current_battery_level, 0, true, lastChargingPower * -1.0, (double)latitude, (double)longitude);
@@ -1383,6 +1410,32 @@ namespace TeslaLogger
             }
         }
 
+        private bool IsSkippedForVin(dynamic vinArray)
+        {
+            if (vinArray is JArray array)
+            {
+                foreach (dynamic vin in array)
+                {
+                    if (vin?.ToString() == car.Vin)
+                        return true;
+                }
+            }
+
+            return false;
+        }
+
+        // Remove a fatal error that turns out not to apply to this car, e.g. a "missing_key"
+        // stored by an earlier version. The dashboard keeps showing FatalError until
+        // CreateCurrentJSON runs again with an empty value.
+        private void ClearFatalError(string expected)
+        {
+            if (car.CurrentJSON.FatalError == expected)
+            {
+                car.CurrentJSON.FatalError = null;
+                car.CurrentJSON.CreateCurrentJSON();
+            }
+        }
+
         private void handleLoginResponse(dynamic j)
         {
             try
@@ -1392,6 +1445,12 @@ namespace TeslaLogger
                 
                 if (updated_vehicles == "1")
                 {
+                    ResetTelemetryLoginBackoff();
+                    if (databaseCalls)
+                        car.DbHelper.UpdateCarColumn("fleetTelemetryUnsupported", "0");
+                    // the car streams now: markers stored by an earlier login are outdated
+                    ClearFatalError("missing_key");
+                    ClearFatalError("unsupported_hardware");
                     string cfg = j["Config"];
                     Log("LoginRespone: OK / Config: " + cfg);
                     return;
@@ -1401,21 +1460,37 @@ namespace TeslaLogger
 
                 if (skipped_vehicles != null)
                 {
-                    dynamic missing_key = skipped_vehicles["missing_key"];
-
-                    if (missing_key is JArray arrayMissing_key)
+                    // Tesla lists cars that can never pair a key (e.g. old Model S/X without
+                    // command signing hardware) in unsupported_hardware and in missing_key at
+                    // the same time. The "Virtual Key missing" message would send the user to a
+                    // setup page at tesla.com/_ak that does not offer these cars. Use a own
+                    // marker instead: the dashboard shows a message with a link back to the
+                    // Owners API credentials page and remembers the result in the car table, so
+                    // the credentials page can show the virtual key as "not applicable".
+                    if (IsSkippedForVin(skipped_vehicles["unsupported_hardware"]))
                     {
-                        if (arrayMissing_key?.Count == 1)
-                        {
-                            dynamic mkvin = arrayMissing_key[0];
-                            if (mkvin?.ToString() == car.Vin)
-                            {
-                                Log("LoginRespone: missing_key");
-                                car.CurrentJSON.FatalError = "missing_key";
-                                car.CurrentJSON.CreateCurrentJSON();
-                                return;
-                            }
-                        }
+                        Log("LoginRespone: unsupported_hardware -- no fleet telemetry and no virtual key for this car");
+                        if (databaseCalls)
+                            car.DbHelper.UpdateCarColumn("fleetTelemetryUnsupported", "1");
+                        car.CurrentJSON.FatalError = "unsupported_hardware";
+                        car.CurrentJSON.CreateCurrentJSON();
+                        return;
+                    }
+
+                    if (IsSkippedForVin(skipped_vehicles["missing_key"]))
+                    {
+                        Log("LoginRespone: missing_key");
+                        car.CurrentJSON.FatalError = "missing_key";
+                        car.CurrentJSON.CreateCurrentJSON();
+                        return;
+                    }
+
+                    if (IsSkippedForVin(skipped_vehicles["max_configs"]))
+                    {
+                        Log("LoginRespone: max_configs");
+                        car.CurrentJSON.FatalError = "max_configs";
+                        car.CurrentJSON.CreateCurrentJSON();
+                        return;
                     }
                 }
 
@@ -1430,13 +1505,67 @@ namespace TeslaLogger
                 else if (response.ToString().Contains("token expired"))
                 {
                     Log("Login Error: token expired!");
-                    car.webhelper.GetToken();
+                    string oldToken = car.Tesla_Token;
+                    string newToken = car.webhelper.GetToken();
+
+                    if (!IsUsableNewToken(newToken, oldToken))
+                    {
+                        tokenRefreshFailedRetryCount++;
+                        int backoffMs = BackoffMs(tokenRefreshFailedRetryCount, tokenRefreshFailedBackoffMs, tokenRefreshFailedBackoffMaxMs);
+
+                        Log("Token refresh failed! No relogin. Backoff " + backoffMs / 1000 + "s (retry " + tokenRefreshFailedRetryCount + ")");
+                        Thread.Sleep(backoffMs);
+                    }
+                    else
+                    {
+                        tokenRefreshFailedRetryCount = 0;
+
+                        // Neues Token, gleiche Ablehnung: das Problem ist nicht das Token selbst.
+                        // Ab dem zweiten Fall vor dem Relogin pausieren, sonst entsteht ein
+                        // Reconnect-Loop (im Feld gemessen: 2,7 Verbindungen pro Sekunde).
+                        telemetryLoginRejectedCount++;
+                        if (telemetryLoginRejectedCount > 1)
+                        {
+                            int backoffMs = BackoffMs(telemetryLoginRejectedCount, telemetryLoginRejectedBackoffMs, telemetryLoginRejectedBackoffMaxMs);
+                            Log("Telemetry Login rejected (count " + telemetryLoginRejectedCount + "). Relogin backoff " + backoffMs / 1000 + "s");
+                            Thread.Sleep(backoffMs);
+                        }
+
+                        handleTokenRefreshed?.Invoke(this, EventArgs.Empty);
+                    }
                 }
             }
             catch (Exception ex)
             {
                 Log(ex.ToString());
             }
+        }
+
+        /// <summary>
+        /// Hat der Token-Refresh etwas gebracht? Ein Token, das gerade mit 401 abgelehnt wurde, führt
+        /// beim nächsten Login nur zur selben Antwort - also kein Grund für einen sofortigen Relogin.
+        /// </summary>
+        internal static bool IsUsableNewToken(string newToken, string oldToken)
+        {
+            return !String.IsNullOrEmpty(newToken) && newToken != "NULL" && newToken != oldToken;
+        }
+
+        /// <summary>Exponentielle Pause: attempt 1 = initialMs, dann verdoppelt, begrenzt auf maxMs.</summary>
+        internal static int BackoffMs(int attempt, int initialMs, int maxMs)
+        {
+            int backoffMs = initialMs;
+
+            for (int i = 1; i < attempt && backoffMs < maxMs; i++)
+                backoffMs = Math.Min(backoffMs * 2, maxMs);
+
+            return Math.Min(backoffMs, maxMs);
+        }
+
+        /// <summary>Der Telemetrie-Login läuft wieder - die Relogin-Pausen vergessen.</summary>
+        internal void ResetTelemetryLoginBackoff()
+        {
+            tokenRefreshFailedRetryCount = 0;
+            telemetryLoginRejectedCount = 0;
         }
 
 
@@ -1491,7 +1620,13 @@ namespace TeslaLogger
                                 break;
                         }
 
-                        await DBHelper.ExecuteSQLQueryAsync($"insert into alert_audiences (alertsID,audienceID) values ({id}, {aid})");
+                        if (aid < 0)
+                            continue; // unknown audience was already reported above - do not store -1
+
+                        // the same audience can appear twice in one alert payload (or the same alert
+                        // is processed again) - "insert ignore" keeps this idempotent instead of
+                        // throwing "Duplicate entry '<alertID>-<audienceID>' for key 'PRIMARY'"
+                        await DBHelper.ExecuteSQLQueryAsync($"insert ignore into alert_audiences (alertsID,audienceID) values ({id}, {aid})");
                     }
                 }
             }
@@ -1675,7 +1810,7 @@ namespace TeslaLogger
                                 lastPackCurrent = d;
                                 lastPackCurrentDate = date;
 
-                                PrintPS();
+                                PrintKW();
 
                                 await CheckDetailedChargeStateAsync(date);
 
@@ -1706,7 +1841,7 @@ namespace TeslaLogger
                             {
                                 lastPackVoltage = d;
                                 lastPackVoltageDate = date;
-                                PrintPS();
+                                PrintKW();
                             }
                         }
 
@@ -1782,15 +1917,27 @@ namespace TeslaLogger
             }
         }
 
-        private decimal? PrintPS()
+        /// <summary>
+        /// Battery power in kW (positive = consuming, negative = regenerating).
+        /// InsertPosAsync expects kW and converts the value to PS itself, so no kW/PS conversion
+        /// is done here - see issue #1790. PS is only printed for the log.
+        /// </summary>
+        internal decimal? PrintKW()
         {
             if (lastPackVoltage == null)
                 return null;
 
-            var PS = lastPackVoltage * lastPackCurrent / 1000.0 * -1 * 1.3596;
-            PS = PS * 0.9; // Wirkungsgrad
-            Log($"lastPackVoltage: {lastPackVoltage:F1}V / lastPackCurrent: {lastPackCurrent:F1}A / Power: {PS:F1} PS");
-            return decimal.Round((decimal)PS, 1);
+            // plausibility check: a single wrong PackCurrent sample produces a physically impossible value
+            if (lastPackVoltage < 50 || lastPackVoltage > 1500 || Math.Abs(lastPackCurrent) > 3000)
+            {
+                Log($"Telemetry Power ignored: lastPackVoltage: {lastPackVoltage:F1}V / lastPackCurrent: {lastPackCurrent:F1}A");
+                return null;
+            }
+
+            var kW = lastPackVoltage * lastPackCurrent / 1000.0 * -1;
+
+            Log($"lastPackVoltage: {lastPackVoltage:F1}V / lastPackCurrent: {lastPackCurrent:F1}A / Power: {kW:F1} kW / {kW * 1.3596:F1} PS");
+            return decimal.Round((decimal)kW, 1);
         }
 
         private async Task StartDCChargingAsync(DateTime date)
@@ -2114,7 +2261,7 @@ namespace TeslaLogger
         {
             long ts = DateTimeToUTC_UnixTimestamp(date);
 
-            var power = PrintPS();
+            var power = PrintKW();
 
             if (databaseCalls)
                 lastposid = await car.DbHelper.InsertPosAsync(ts.ToString(), lastLatitude, lastLongitude, speed, power, lastOdometer, lastIdealBatteryRange, lastRatedRange, lastSoc, lastInsideTemp, lastOutsideTemp, "");

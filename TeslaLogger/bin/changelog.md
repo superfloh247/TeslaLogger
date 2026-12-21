@@ -1,3 +1,71 @@
+
+# Version 1.64.3
+- BF: fleet telemetry power was converted from kW to PS twice since 1.63.12.0, the power values in the dashboards were about 22 % too high; the values are now correct and existing drives are fixed automatically by the update
+- BF: impossible power spikes caused by single bad telemetry power samples are ignored
+- BF: the car stopped being logged after a Tesla token refresh (deadlock, until restart)
+- BF: very short ghost trips (under 0.1 km) are filtered out and no longer show up as the last trip on the dashboard
+- BF: a telemetry connection that is rejected by the server (e.g. expired token) reconnected several times per second; there is now a rising pause between the reconnects
+- BF: admin panel pages broke or used the wrong car when opened from Grafana links with a missing or empty id (charging costs, credentials, ...)
+- Docker: Grafana could remove its built-in MySQL plugin when the background plugin update failed, breaking the teslalogger datasource; please update docker-compose.yml
+- Opening the web server root page now redirects directly to the admin panel
+
+# Version 1.64.2
+- BF: expired subscriptions (5 day grace period like the teslalogger.de whitelist) now show the subscription warning in the admin panel and offer to buy a new one instead of "manage subscription"
+- BF: the "please update docker-compose.yml" message was shown while Grafana was still starting; it is now only shown when an outdated Grafana version really answers
+- Speed and Temperature Dashboard: explains that the outside temperature is only recorded with an active telemetry subscription (the free tier has no temperature fields)
+- Charging costs edited by the user are no longer overwritten by the next download of the Tesla charging history
+- Admin panel: better mobile view and a bigger map on desktop
+- Restore: the maximum upload size is raised to 1 GB (php.ini) and shown on the restore pages
+
+# Version 1.64.1
+- New Dashboard: Speed and Temperature inspired by: [tero-jarvinen](https://github.com/tero-jarvinen/teslamate-speed-temperature)
+
+# Version 1.64.0
+- Update: every update step is now reported to teslalogger.de, crashes between "start" and "download" show up as an error with the phase that failed
+- Update: fixed crash in CleanupBackupFolder when the backup folder is empty but less than 1 GB is free (prevented updates and DB migrations)
+- Update: no more exception on docker when copying grafana sample.yaml (grafana runs in its own container there)
+- New UI for the whole admin panel
+- Lucid: preconditioning and battery heater support (new icons in the dashboard)
+- Maps: Leaflet updated to 1.9.4, fixed OpenStreetMap "403 Referer required" tile error, scroll wheel zoom is enabled again
+- Docker: database and telemetry settings can be configured with environment variables
+- Refresh the fleet telemetry config automatically if online telemetry is stale
+- Show a fatal error in the admin panel if Tesla rejects the telemetry config (max_configs)
+- NearbySuC: use the new service link, guest availability is not available anymore
+- BF: Fahrenheit conversion in Trip.json
+- BF: Degradation dashboard panels were missing
+- BF: recover from refused MQTT connections (prevented 100% CPU load)
+- BF: switch from Owners API to Fleet API
+
+# Version 1.63.24
+- Please update docker-compose.yml: [LINK](https://github.com/bassmaster187/TeslaLogger/blob/master/docker_setup.md#docker-update--upgrade)
+- Watchtower cleanup: remove old images after update
+- Grafana doesn't forget settings of starred dashboards anymore (and other settings as well). Grafana.db is now persistend if you update docker-compose.yml
+
+# Version 1.63.23
+- Use PHP 8.5.12 to fix security issues. (PHP2SHELL vulnerability)
+- Use Debian Trixie
+
+# Version 1.63.22.3
+- BF: MQTT commands (teslalogger/command/...) were ignored after a reconnect to the MQTT broker, because the subscription was not restored (reconnect uses cleanSession=true)
+- MQTT: the command response is now published to teslalogger/command/<VIN>/<command>/result, so home-automation setups can verify the command (e.q. vehicle unavailable)
+
+# Version 1.63.22.2
+- Grafana 13.2.4 (Security Update)
+
+# Version 1.63.22
+- Grafana 13 update 
+- Trackmap Panel (React update for Grafana 13 compatibility) now with Ionity & EnBW icons
+- Journey, Charging, Consumption dashboards with Ionity/EnBW icons too
+- New go-E Wallbox support
+- MCP Server send live data to AI clients like Claude Desktop. More info: [LINK](https://teslalogger.de/docs/extras/mcp-server)
+
+# Version 1.63.20.4
+- Model S/X up to model year 2021 with MCU2 are now also supported by the official Fleet API.
+
+# Version 1.63.15
+- MCP Server: get_tripsummary and get_chargesummary for a given time range. This is especially useful for AI clients to get a quick summary of the last trip or charging session without the need to parse all the data points.
+- BF: Restore backup
+
 # Version 1.63.14 with AI Client Support!
 - AI clients like Claude Desktop can connect to TeslaLogger's MCP server. This opens up a wide range of new possibilities. More info: [LINK](https://teslalogger.de/docs/extras/mcp-server)
 - Support Lucid Gravity
@@ -28,7 +96,7 @@
 - EVCC: fix for changed JSON shema since version 0.207
 
 # Version 1.63.7
-- Info about deprecated Docker. Please update to new Teslalogger Image: [LINK](https://github.com/bassmaster187/TeslaLogger/blob/master/docs/en/upgrade-to-net8-docker.md)
+- Info about deprecated Docker. Please update to new Teslalogger Image: [LINK](https://github.com/bassmaster187/TeslaLogger/blob/master/docs/en/installation/upgrade-to-net8-docker.md)
 
 # Version 1.63.2
 - faster logging (positions every 10 seconds)
@@ -203,7 +271,7 @@
 - Bugfix in upgrade zu Debian Buster
 
 # Version 1.54.24
-- Update Grafana to 10.0.1 Note: Grafana 10.0.1 is not compatible with old Raspberry PI3 OS. You have to update it [manually](https://github.com/bassmaster187/TeslaLogger/blob/master/docs/en/os_upgrade.md) 
+- Update Grafana to 10.0.1 Note: Grafana 10.0.1 is not compatible with old Raspberry PI3 OS. You have to update it [manually](https://github.com/bassmaster187/TeslaLogger/blob/master/docs/en/installation/os_upgrade.md) 
 
 # Version 1.54.22
 - Restore chargingstate from backup [Docs](https://github.com/bassmaster187/TeslaLogger/blob/master/docs/en/faq.md#grafana-dashboard-charging-history--ladehistorie-has-wrong-entries-for-total-costs)

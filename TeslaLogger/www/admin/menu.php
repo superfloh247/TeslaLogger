@@ -33,7 +33,11 @@ function menu($title, $prefix = "")
 	global $car_inactive;
 	global $vehicle_location;
 
-    $current_carid = isset($_SESSION["carid"]) ? $_SESSION["carid"] : GetDefaultCarId();
+    // fehlende, leere oder 0 im Session nimmt das Standardfahrzeug: sonst verlinkt das
+    // Menu journeys.php?carid= und die Zielseite hat ein leeres Token im JavaScript
+    $current_carid = isset($_SESSION["carid"]) ? intval($_SESSION["carid"]) : 0;
+    if ($current_carid < 1)
+        $current_carid = GetDefaultCarId();
 
 	GetFileFromTeslaloggerAndWriteToTMP("dashboardlinks.txt");
     $alldashboards = file_get_contents("/tmp/dashboardlinks.txt");
@@ -97,6 +101,18 @@ function menu($title, $prefix = "")
 
     $ref = "?token=" . $tasker_token . "&ref=" . full_path()."&car=".$car;
 ?>
+<link rel="stylesheet" href="static/teslalogger_ui.css?v=30">
+<link rel="stylesheet" href="static/teslalogger_menu.css?v=2">
+<div id="tl_confirm_dialog" class="tl-dialog" hidden>
+	<div class="tl-dialog-card">
+		<h2 class="tl-dialog-title" id="tl_confirm_title"></h2>
+		<p class="tl-dialog-text" id="tl_confirm_question"></p>
+		<div class="tl-dialog-actions">
+			<button type="button" class="tl-dialog-cancel" id="tl_confirm_cancel"><?php t("Cancel"); ?></button>
+			<button type="button" class="tl-dialog-ok" id="tl_confirm_ok"><?php t("Yes"); ?></button>
+		</div>
+	</div>
+</div>
 <header id="masthead" class="site-header" role="banner">
     <div class="header-main">
         <h1 class="site-title"><a href="<?php echo $prefix; ?>index.php?carid=<?=$current_carid?>" rel="home"><img src="logo.jpg" alt="Logo"> <?PHP echo(t($title)); ?></a></h1>
@@ -128,10 +144,10 @@ function menu($title, $prefix = "")
 						<a href="<?php echo $prefix; ?>logfile.php"><?php t("Logfile"); ?></a>
 					</li>
 					<li id="menu-item-2" class="menu-item menu-item-type-custom menu-item-object-custom menu-item-2">
-						<a href="javascript:BackgroudRun('restartlogger.php', '<?php t("Reboot!"); ?>')"><?php t("Restart"); ?></a>
+						<a href="javascript:confirmAction('<?php t("Restart confirmation"); ?>', '<?php t("Do you really want to restart TeslaLogger?"); ?>', 'restartlogger.php', '<?php t("Restart TeslaLogger"); ?>')"><?php t("Restart"); ?></a>
 					</li>
 					<li id="menu-item-3" class="menu-item menu-item-type-custom menu-item-object-custom menu-item-3">
-						<a href="javascript:BackgroudRun('update.php', '<?php t("Reboot!"); ?>')"><?php t("Update"); ?></a>
+						<a href="javascript:confirmAction('<?php t("Update confirmation"); ?>', '<?php t("Do you really want to update TeslaLogger?"); ?>', 'update.php', '<?php t("Update TeslaLogger"); ?>')"><?php t("Update"); ?></a>
 					</li>
 					<li id="menu-item-7" class="page_item_has_children">
 						<a href="#"><?php t("Dashboards"); ?></a>
@@ -199,7 +215,81 @@ function menu($title, $prefix = "")
 	</div>
 </header>
 <script>
-function BackgroudRun($target, $text, $reload=false)
+function confirmAction($title, $question, $target, $text, $reload, $redirect)
+  {
+		var dialog = document.getElementById('tl_confirm_dialog');
+
+		if (dialog)
+			dialog.removeAttribute('hidden');
+
+		var title = document.getElementById('tl_confirm_title');
+		var question = document.getElementById('tl_confirm_question');
+
+		if (title)
+			title.textContent = $title;
+
+		if (question)
+			question.textContent = $question;
+
+		var ok = document.getElementById('tl_confirm_ok');
+
+		if (ok)
+		{
+			ok.textContent = <?php echo json_encode(get_text("Yes")); ?>;
+			ok.onclick = function()
+			{
+				closeConfirmDialog();
+				BackgroudRun($target, $text, $reload, $redirect);
+			};
+		}
+
+		document.getElementById('tl_confirm_cancel').onclick = closeConfirmDialog;
+  }
+
+// Same as confirmAction but without an action behind it: information dialog in the same design.
+// Every admin panel dialog uses this tl_confirm dialog (tl-dialog), not jQuery UI.
+function infoAction($title, $question)
+  {
+		var dialog = document.getElementById('tl_confirm_dialog');
+
+		if (dialog)
+			dialog.removeAttribute('hidden');
+
+		var title = document.getElementById('tl_confirm_title');
+		var question = document.getElementById('tl_confirm_question');
+
+		if (title)
+			title.textContent = $title;
+
+		if (question)
+			question.textContent = $question;
+
+		var ok = document.getElementById('tl_confirm_ok');
+
+		if (ok)
+		{
+			ok.textContent = <?php echo json_encode(get_text("OK")); ?>;
+			ok.onclick = closeConfirmDialog;
+		}
+
+		document.getElementById('tl_confirm_cancel').onclick = closeConfirmDialog;
+  }
+
+function closeConfirmDialog()
+  {
+		var dialog = document.getElementById('tl_confirm_dialog');
+
+		if (dialog)
+			dialog.setAttribute('hidden', '');
+  }
+
+document.addEventListener('keydown', function(e)
+{
+	if (e.key == 'Escape')
+		closeConfirmDialog();
+});
+
+function BackgroudRun($target, $text, $reload=false, $redirect="")
   {
 	  $.ajax($target, {
 		data: {
@@ -210,16 +300,24 @@ function BackgroudRun($target, $text, $reload=false)
 		function success(name) {
 			alert($text);
 
-            if ($reload)
-                location.reload(true);
+			AfterBackgroundRun();
 		},
 		function fail(data, status) {
 			alert($text);
 
-            if ($reload)
-                location.reload(true);
+			AfterBackgroundRun();
 		}
 	);
+
+	// A page can ask for a target page instead of a reload. The restore uses it:
+	// reloading its own page would start the restore again.
+	function AfterBackgroundRun()
+	{
+		if ($redirect != "")
+			location.href = $redirect;
+		else if ($reload)
+			location.reload(true);
+	}
   }
   </script>
 <script type='text/javascript' src='static/functions.js?ver=20150315'></script>

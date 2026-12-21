@@ -417,6 +417,28 @@ namespace TeslaLogger
             }
         }
 
+        /// <summary>
+        /// Mercedes VINs use the German WMIs (WDD/WDB classic, W1x/W2x/W4x/W9x modern,
+        /// WME smart). BMW (WBA/WBY), VW (WV) and Audi (WAU/WUA) are excluded on purpose.
+        /// No decoding is attempted - the model name comes from the mbapi2020 master data.
+        /// </summary>
+        internal static bool IsMercedesVin(string vin)
+        {
+            if (string.IsNullOrEmpty(vin) || vin.Length < 3)
+                return false;
+
+            if (vin.StartsWith("WDD", StringComparison.Ordinal)
+                || vin.StartsWith("WDB", StringComparison.Ordinal)
+                || vin.StartsWith("WME", StringComparison.Ordinal))
+                return true;
+
+            // Modern Mercedes WMIs: W1xx / W2xx / W4xx / W9xx (e.g. W1V = EQV, W1KE = GLC)
+            if (vin[0] == 'W' && (vin[1] == '1' || vin[1] == '2' || vin[1] == '4' || vin[1] == '9'))
+                return true;
+
+            return false;
+        }
+
         internal static object VINDecoder(string vin, out int year, out string carType, out bool AWD, out bool MIC, out string battery, out string motor, out bool MIG)
         {
             if (vin == null || vin == "")
@@ -441,6 +463,18 @@ namespace TeslaLogger
                 motor = "";
                 MIG = false;
                 return LucidVINDecoder(vin, out year, out carType, out AWD, out MIC, out battery, out motor);
+            }
+
+            if (IsMercedesVin(vin))
+            {
+                year = 0;
+                carType = "Mercedes";
+                AWD = false;
+                MIC = false;
+                battery = "";
+                motor = "";
+                MIG = false;
+                return carType;
             }
 
 
@@ -1292,20 +1326,18 @@ namespace TeslaLogger
 
                 if (File.Exists(filename))
                 {
-                    return File.ReadAllText(filename);
+                    return File.ReadAllText(filename).Trim();
                 }
-                else
+
+                // no VERSION file (Docker or tarball install): fall back to the HTTP API.
+                // short timeout: a still starting Grafana may accept the connection but not answer.
+                string host = Tools.IsDocker() ? "grafana:3000" : "localhost:3000";
+                using (HttpClient httpClient = new HttpClient())
                 {
-                    if (Tools.IsDocker())
-                    {
-                        string temp = null;
-                        using (HttpClient httpClient = new HttpClient())
-                        {
-                            temp = httpClient.GetStringAsync("http://grafana:3000/api/health").GetAwaiter().GetResult();
-                            dynamic j = JsonConvert.DeserializeObject(temp);
-                            return j["version"];
-                        }
-                    }
+                    httpClient.Timeout = TimeSpan.FromSeconds(10);
+                    string temp = httpClient.GetStringAsync($"http://{host}/api/health").GetAwaiter().GetResult();
+                    dynamic j = JsonConvert.DeserializeObject(temp);
+                    return j["version"];
                 }
 
             }
@@ -1853,7 +1885,11 @@ namespace TeslaLogger
                     while (FreeDiskSpaceMB() < 1024 && retries < 32)
                     {
                         retries++;
-                        FileInfo fi = di.GetFiles().OrderBy(p => p.LastWriteTime).First<FileInfo>();
+                        // the loop above may already have deleted every backup file - without a file
+                        // left there is nothing to delete and First() would throw "Sequence contains no elements"
+                        FileInfo fi = di.GetFiles().OrderBy(p => p.LastWriteTime).FirstOrDefault();
+                        if (fi == null)
+                            break;
                         try
                         {
                             Logfile.Log("Housekeeping: (rule: at least 1024mb free) delete file " + fi.Name);
@@ -2454,32 +2490,96 @@ WHERE
 
             return null;
         }
+
+        static bool? _composeIsLatest;
+        static DateTime _composeCheckTime = DateTime.MinValue;
+
+        public const int LATEST_COMPOSE_VERSION = 1;
+
+        public static int? DockerComposeVersion()
+        {
+            // The version is set in the docker-compose.yml as an environment variable
+            // on the teslalogger service. Not present on outdated compose files.
+            return int.TryParse(Environment.GetEnvironmentVariable("COMPOSE_VERSION"), out int version) ? version : (int?)null;
+        }
+
+        public static bool? DockerComposeIsLatest()
+        {
+            // true = latest, false = outdated, null = unknown (not in docker)
+            // The COMPOSE_VERSION env var is the source of truth: if it's not set,
+            // the compose file is outdated.
+            if (!Tools.IsDocker())
+                return null;
+
+            if (_composeIsLatest != null && (DateTime.UtcNow - _composeCheckTime).TotalMinutes < 10)
+                return _composeIsLatest;
+
+            int? composeVersion = DockerComposeVersion();
+            if (composeVersion == null)
+            {
+                _composeIsLatest = false;
+                _composeCheckTime = DateTime.UtcNow;
+                Logfile.Log("Docker compose check: COMPOSE_VERSION env var not set (outdated)");
+            }
+            else
+            {
+                _composeIsLatest = composeVersion == LATEST_COMPOSE_VERSION;
+                _composeCheckTime = DateTime.UtcNow;
+                Logfile.Log("Docker compose check: version " + composeVersion +
+                    (_composeIsLatest.Value ? " (latest)" : " (outdated, expected " + LATEST_COMPOSE_VERSION + ")"));
+            }
+
+            return _composeIsLatest;
+        }
     }
 
     public static class EventBuilderExtension
     {
         static String lastFirstCar;
+
+        // identifies this Teslalogger installation: tasker_hash of the first car (cached).
+        // used for Exceptionless user identity and for the central update log (update_log.php)
+        public static string GetFirstCarUserID()
+        {
+            return GetFirstCarUserID(out bool _);
+        }
+
+        // dbAnswered: the database replied, even if no car is configured yet - this distinguishes
+        // "database is still starting" (retry makes sense) from "fresh installation without cars" (retry is pointless)
+        public static string GetFirstCarUserID(out bool dbAnswered)
+        {
+            dbAnswered = false;
+
+            if (lastFirstCar != null)
+            {
+                dbAnswered = true;
+                return lastFirstCar;
+            }
+
+            using (MySqlConnection con = new MySqlConnection(DBHelper.DBConnectionstring))
+            {
+                con.Open();
+                dbAnswered = true;
+                using (MySqlCommand cmd = new MySqlCommand("SELECT tasker_hash FROM cars where length(tasker_hash) >= 8 limit 1", con))
+                {
+                    object o = cmd.ExecuteScalar()?.ToString();
+                    if (o is String && o.ToString().Length >= 8)
+                    {
+                        lastFirstCar = o.ToString();
+                        return lastFirstCar;
+                    }
+                }
+            }
+            return null;
+        }
+
         public static EventBuilder FirstCarUserID(this EventBuilder v)
         {
             try
             {
-                if (lastFirstCar != null)
-                    return v.SetUserIdentity(lastFirstCar);
-
-                using (MySqlConnection con = new MySqlConnection(DBHelper.DBConnectionstring))
-                {
-                    con.Open();
-                    using (MySqlCommand cmd = new MySqlCommand("SELECT tasker_hash FROM cars where length(tasker_hash) >= 8 limit 1", con))
-                    {
-                        object o = cmd.ExecuteScalar()?.ToString();
-                        if (o is String && o.ToString().Length >= 8)
-                        {
-                            lastFirstCar = o.ToString();
-                            return v.SetUserIdentity(o.ToString());
-                        }
-                    }
-                }
-
+                string firstCar = GetFirstCarUserID();
+                if (firstCar != null)
+                    return v.SetUserIdentity(firstCar);
             }
             catch (Exception)
             {

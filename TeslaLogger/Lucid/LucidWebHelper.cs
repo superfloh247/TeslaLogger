@@ -30,7 +30,7 @@ namespace TeslaLoggerNET8.Lucid
         private double longitude;
         private long last_updated_ms;
         private double kwhr;
-        private double PS;
+        private double PowerkW;
         private double front_left_tire_pressure_bar;
         private double rear_left_tire_pressure_bar;
         private double front_right_tire_pressure_bar;
@@ -43,10 +43,16 @@ namespace TeslaLoggerNET8.Lucid
         private bool isDoorLocked;
         private DateTime lastCapacity_kwhr = DateTime.MinValue;
         private DateTime lastBatteryHealthLevel = DateTime.MinValue;
+        private bool hvac_preconditioning;
+        private bool battery_preconditioning;
+
+        // When false the parser only updates in-memory state and skips every database and file
+        // side effect. Used by the unit tests that replay recorded raw Lucid data.
+        internal bool databaseCalls = true;
 
         internal LucidWebHelper(LucidCar car) : base(car)
         {
-            car.CurrentJSON.current_car_version = car.DbHelper.GetLastCarVersion();
+            car.CurrentJSON.current_car_version = car.CarInDB > 0 ? car.DbHelper.GetLastCarVersion() : "";
 
             byte[] tempTasker = Encoding.UTF8.GetBytes(car.Vin + car.TeslaName);
 
@@ -99,8 +105,9 @@ namespace TeslaLoggerNET8.Lucid
             if (justinsertdb || isDriving)
             {
                 var ts = Tools.ToUnixTime(DateTime.UtcNow) * 1000;
-                await SendDataToAbetterrouteplannerAsync(ts, battery_level, speed, false, PS, latitude, longitude);
-                int id = await car.DbHelper.InsertPosAsync(ts.ToString(), latitude, longitude, (int)Math.Round(speed), (decimal)PS, car.CurrentJSON.current_odometer, ideal_battery_range, ideal_battery_range, battery_level, car.CurrentJSON.current_inside_temperature, car.CurrentJSON.current_outside_temperature, elevation);
+                await SendDataToAbetterrouteplannerAsync(ts, battery_level, speed, false, PowerkW, latitude, longitude);
+                // InsertPosAsync expects kW and converts it to PS itself - see issue #1790
+                int id = await car.DbHelper.InsertPosAsync(ts.ToString(), latitude, longitude, (int)Math.Round(speed), (decimal)PowerkW, car.CurrentJSON.current_odometer, ideal_battery_range, ideal_battery_range, battery_level, car.CurrentJSON.current_inside_temperature, car.CurrentJSON.current_outside_temperature, elevation);
                 car.Log("Insert Pos " + id);
             }
             
@@ -144,9 +151,6 @@ namespace TeslaLoggerNET8.Lucid
             if (ts.TotalSeconds < 5)
                 return;
 
-            var last_updated_ms_before = last_updated_ms;
-            var kwhr_before = kwhr;
-
             //lastData = System.IO.File.ReadAllText(@"C:\dev\TeslaLoggerNET8\TeslaLogger\bin\Debug\net8.0\lucid\20250430122944434.txt");
             lastData = PythonLucidAPI(car.TeslaName, car.TeslaPasswort, car.FleetApiAddress, (LucidCar)car, out string error);
             if (!string.IsNullOrEmpty(error))
@@ -158,13 +162,18 @@ namespace TeslaLoggerNET8.Lucid
 
             lastNewData = DateTime.UtcNow;
 
-            // var j = JsonConvert.DeserializeObject(ret);
+            ParseLucidData(lastData);
+        }
 
-            // System.IO.File.WriteAllText("lucid/" + DateTime.Now.ToString("yyyyMMddHHmmssfff") + ".txt", lastData);
+        // Parses the raw Lucid API text output (protobuf text format, one "key: value" per line)
+        // and updates the car state. Extracted from GetNewData so it can be unit tested against
+        // recorded raw data (testdata/Lucid_Lucy_raw_*.txt) without calling the Lucid API or the DB.
+        internal void ParseLucidData(string lastData)
+        {
+            var last_updated_ms_before = last_updated_ms;
+            var kwhr_before = kwhr;
 
-
-
-            string[] lines = lastData.Split(new[] { Environment.NewLine }, StringSplitOptions.RemoveEmptyEntries);
+            string[] lines = lastData.Split(new[] { "\r\n", "\n" }, StringSplitOptions.RemoveEmptyEntries);
 
             string currentVIN = "";
 
@@ -253,13 +262,25 @@ namespace TeslaLoggerNET8.Lucid
                                 handleCarVersion(value);
                                 break;
                             case "power":
-                                if (!value.Contains("HVAC"))
+                                // The raw Lucid output contains two "power:" lines: the top level
+                                // power state (POWER_STATE_*) and the nested hvac power state
+                                // (HVAC_*). The nested hvac state is the climate preconditioning
+                                // signal: HVAC_OFF means idle, anything else (e.g. HVAC_PRECONDITION)
+                                // means the climate / preconditioning is running.
+                                if (value.StartsWith("HVAC_", StringComparison.Ordinal))
+                                    hvac_preconditioning = value != "HVAC_OFF";
+                                else
                                 {
                                     if (power != value)
                                         car.Log("Power: " + value + " Range: " + ideal_battery_range);
 
                                     power = value;
                                 }
+                                break;
+                            case "preconditioning_status":
+                                // Battery pack preconditioning (battery { preconditioning_status: ... }).
+                                // Enum: BATTERY_PRECON_UNKNOWN / OFF / ON / UNAVAILABLE.
+                                battery_preconditioning = value == "BATTERY_PRECON_ON";
                                 break;
                             case "speed":
                                 speed = Tools.KmToMl(double.Parse(value, CultureInfo.InvariantCulture), 1);
@@ -303,12 +324,15 @@ namespace TeslaLoggerNET8.Lucid
                                 var tire_pressure_last_updated2 = long.Parse(value, CultureInfo.InvariantCulture);
                                 if (tire_pressure_last_updated2 != tire_pressure_last_updated)
                                 {
-                                    DateTime d = DateTimeOffset.FromUnixTimeMilliseconds(tire_pressure_last_updated2 * 1000).DateTime;
+                                    DateTime d = TireTimestampToLocalDateTime(tire_pressure_last_updated2);
                                     tire_pressure_last_updated = tire_pressure_last_updated2;
-                                    _ = car.DbHelper.InsertTPMSAsync(1, front_left_tire_pressure_bar, d);
-                                    _ = car.DbHelper.InsertTPMSAsync(2, front_right_tire_pressure_bar, d);
-                                    _ = car.DbHelper.InsertTPMSAsync(3, rear_left_tire_pressure_bar, d);
-                                    _ = car.DbHelper.InsertTPMSAsync(4, rear_right_tire_pressure_bar, d);
+                                    if (databaseCalls)
+                                    {
+                                        _ = car.DbHelper.InsertTPMSAsync(1, front_left_tire_pressure_bar, d);
+                                        _ = car.DbHelper.InsertTPMSAsync(2, front_right_tire_pressure_bar, d);
+                                        _ = car.DbHelper.InsertTPMSAsync(3, rear_left_tire_pressure_bar, d);
+                                        _ = car.DbHelper.InsertTPMSAsync(4, rear_right_tire_pressure_bar, d);
+                                    }
                                 }
                                 break;
 
@@ -344,8 +368,11 @@ namespace TeslaLoggerNET8.Lucid
                                 if (car.DisplayName != tempNickname)
                                 {
                                     car.DisplayName = tempNickname;
-                                    car.WriteSettings();
-                                    car.webhelper.TaskerWakeupfile(true);
+                                    if (databaseCalls)
+                                    {
+                                        car.WriteSettings();
+                                        car.webhelper.TaskerWakeupfile(true);
+                                    }
                                 }
                                 break;
 
@@ -363,7 +390,8 @@ namespace TeslaLoggerNET8.Lucid
                                 {
                                     lastCapacity_kwhr = DateTime.Now;
                                     double capacity_kwhr = double.Parse(value, CultureInfo.InvariantCulture);
-                                    car.DbHelper.InsertCan(71, capacity_kwhr); // Nominal full pack
+                                    if (databaseCalls)
+                                        car.DbHelper.InsertCan(71, capacity_kwhr); // Nominal full pack
                                     car.Log($"Battery Capacity: {capacity_kwhr} kWh");
                                 }
                                 break;
@@ -372,7 +400,8 @@ namespace TeslaLoggerNET8.Lucid
                                 {
                                     lastBatteryHealthLevel = DateTime.Now;
                                     double battery_health_level = double.Parse(value, CultureInfo.InvariantCulture);
-                                    car.DbHelper.InsertCan(1000, battery_health_level); // Battery Health Level / SOH
+                                    if (databaseCalls)
+                                        car.DbHelper.InsertCan(1000, battery_health_level); // Battery Health Level / SOH
                                     car.Log($"Battery Health Level / SOH: {battery_health_level}");
                                 }
                                 break;
@@ -394,8 +423,24 @@ namespace TeslaLoggerNET8.Lucid
             if (last_updated_ms_before != last_updated_ms && last_updated_ms_before > 0)
                 CalculatePower(last_updated_ms_before, kwhr_before);
 
-            if (Math.Abs(max_cell_temp - max_cell_temp_db) > 0.25 || Math.Abs(min_cell_temp - min_cell_temp_db) > 0.25)
+            if (databaseCalls && (Math.Abs(max_cell_temp - max_cell_temp_db) > 0.25 || Math.Abs(min_cell_temp - min_cell_temp_db) > 0.25))
                 InsertBatteryTemperatureData();
+
+            // Lucid reports cabin climate (hvac.power) and battery pack preconditioning
+            // (battery.preconditioning_status) separately — map each to its own flag, matching
+            // the Tesla API semantics (is_preconditioning vs. battery_heater) so the admin
+            // panel shows the correct icon.
+            if (hvac_preconditioning != car.CurrentJSON.current_is_preconditioning)
+            {
+                car.CurrentJSON.current_is_preconditioning = hvac_preconditioning;
+                car.Log("Preconditioning: " + hvac_preconditioning);
+            }
+
+            if (battery_preconditioning != car.CurrentJSON.current_battery_heater)
+            {
+                car.CurrentJSON.current_battery_heater = battery_preconditioning;
+                car.Log("Battery heater: " + battery_preconditioning);
+            }
 
             car.CurrentJSON.CreateCurrentJSON();
         }
@@ -403,8 +448,11 @@ namespace TeslaLoggerNET8.Lucid
         private void UpdateModelName()
         {
             car.ModelName = "Lucid " + car.CarSpecialType + " " + car.TrimBadging;
-            car.WriteSettings();
-            car.webhelper.TaskerWakeupfile(true);
+            if (databaseCalls)
+            {
+                car.WriteSettings();
+                car.webhelper.TaskerWakeupfile(true);
+            }
         }
 
         private void CalculatePower(long last_updated_ms_before, double kwhr_before)
@@ -415,13 +463,22 @@ namespace TeslaLoggerNET8.Lucid
 
             if (Math.Abs(p) < 1000)
             {
-                PS = p * 1.3596;
-                car.Log($"kwhr {kwhr} / kwhrdiff {kwhrdiff} / ms {ms} / p: {Math.Round(PS, 1)} PS");
+                // kW, InsertPosAsync does the kW -> PS conversion - see issue #1790
+                PowerkW = p;
+                car.Log($"kwhr {kwhr} / kwhrdiff {kwhrdiff} / ms {ms} / p: {Math.Round(PowerkW, 1)} kW / {Math.Round(PowerkW * 1.3596, 1)} PS");
             }
             else
             {
-                car.Log($"ERROR: kwhr {kwhr} / kwhrdiff {kwhrdiff} / ms {ms} / p: {Math.Round(PS, 1)} PS");
+                car.Log($"ERROR: kwhr {kwhr} / kwhrdiff {kwhrdiff} / ms {ms} / p: {Math.Round(PowerkW, 1)} kW");
             }
+        }
+
+        internal static DateTime TireTimestampToLocalDateTime(long unixSeconds)
+        {
+            // pos.Datum and drivestate.StartDate/EndDate are local DateTime values in this database. The Lucid
+            // tire pressure timestamp arrives as UTC epoch seconds, so it must be converted before inserting
+            // into TPMS; otherwise GetAVG_TPMS misses almost every reading.
+            return DateTimeOffset.FromUnixTimeSeconds(unixSeconds).LocalDateTime;
         }
 
         private void InsertBatteryTemperatureData()
@@ -462,9 +519,12 @@ namespace TeslaLoggerNET8.Lucid
                     car.Log("Car Version: " + car_version);
                     car.CurrentJSON.current_car_version = car_version;
 
-                    car.DbHelper.SetCarVersion(car_version);
+                    if (databaseCalls)
+                    {
+                        car.DbHelper.SetCarVersion(car_version);
 
-                    car.webhelper.TaskerWakeupfile(true);
+                        car.webhelper.TaskerWakeupfile(true);
+                    }
                 }
 
             }
